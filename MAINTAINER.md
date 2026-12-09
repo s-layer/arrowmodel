@@ -21,7 +21,7 @@ Verify the setup:
 uv run pytest -x
 ```
 
-All tests should pass. If the Rust extension fails to build, ensure you have a Rust toolchain installed (`rustup` recommended, minimum Rust 1.83).
+All tests should pass. If the Rust extension fails to build, ensure you have a Rust toolchain installed (`rustup` recommended, minimum Rust 1.88).
 
 ### Rebuilding after Rust changes
 
