@@ -40,7 +40,7 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7.6.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -52,7 +52,7 @@ jobs:
         run: uv run pytest --cov=src/arrowmodel --cov-report=xml --cov-report=term
 
       - name: Post coverage comment
-        uses: MishaKav/pytest-coverage-comment@v1.8.0
+        uses: MishaKav/pytest-coverage-comment@v1.13.1
         with:
           pytest-coverage-path: coverage.xml
           github-token: ${{ secrets.GITHUB_TOKEN }}
