@@ -20,7 +20,13 @@ jobs:
     uses: anentropic/github-reviewbot/.github/workflows/fix.yml@main
     with:
       setup-uv: true
-      setup: uv sync --dev
+      # the weekly job's tools and Python, with the sync last so a dependency
+      # that won't install doesn't stop the rest (fix.yml hands a failed setup
+      # to Claude rather than stopping)
+      setup: |
+        uv tool install prek
+        rustup component add rustfmt clippy
+        uv sync --dev --python 3.11
       timeout-minutes: 90
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
