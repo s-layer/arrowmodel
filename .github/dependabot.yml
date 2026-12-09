@@ -16,4 +16,20 @@ updates:
       interval: "weekly"
       day: "monday"
     groups:
-      python-uv: {}
+      python-uv:
+        patterns:
+          - "*"
+
+  # The Rust core. pyo3-arrow pins one pyo3 and one arrow-rs major, so a
+  # pyo3 or arrow bump only builds when all three move together: one group.
+  # There is no Cargo.lock, so builds already take the newest compatible
+  # versions; these PRs are for the releases outside the declared ranges.
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      rust:
+        patterns:
+          - "*"
