@@ -23,7 +23,7 @@ Install arrowmodel
 arrowmodel ships as a pre-built binary wheel for Linux (x86_64, aarch64), macOS on
 Apple Silicon (arm64) and Windows (x64), so no Rust toolchain is needed on those
 platforms. Anywhere else, including Intel Macs, the install builds from source and
-needs Rust 1.83 or later.
+needs Rust 1.88 or later.
 
 .. tab-set::
 

@@ -16,4 +16,30 @@ updates:
       interval: "weekly"
       day: "monday"
     groups:
-      python-uv: {}
+      python-uv:
+        patterns:
+          - "*"
+
+  # The Rust core. There is no Cargo.lock, so builds already take the newest
+  # versions inside the declared ranges; Dependabot only proposes releases
+  # outside them. pyo3-arrow pins one pyo3 and one arrow-rs major, and the
+  # cargo ecosystem doesn't solve a group jointly, so a pyo3 or arrow bump on
+  # its own never builds: those three move together, by hand. For 0.x crates
+  # a minor release is the breaking one, hence semver-minor for pyo3 and
+  # pyo3-arrow.
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      rust:
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "pyo3"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "pyo3-arrow"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "arrow-*"
+        update-types: ["version-update:semver-major"]
