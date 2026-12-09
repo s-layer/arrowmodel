@@ -78,7 +78,8 @@ jobs:
       # rust/Cargo.toml's rust-version is the minimum Rust that README promises for source
       # builds. There is no Cargo.lock, so a source build takes the newest dependency releases;
       # this does the same and builds them on that Rust. When a dependency release needs a
-      # newer compiler this fails: raise rust-version, README.md and MAINTAINER.md together.
+      # newer compiler this fails: raise rust-version and every doc that states it together
+      # (README.md, MAINTAINER.md, docs/index.rst, docs/tutorials/getting-started.rst).
       - name: Check on rust-version
         working-directory: rust
         run: |
