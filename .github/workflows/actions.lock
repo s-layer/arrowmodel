@@ -10,6 +10,7 @@ workflows:
         - 'astral-sh/setup-uv@v10.4.2'
         - 'pyo3/maturin-action@v1.51.0'
     '.github/workflows/ci.yml': []
+    '.github/workflows/claude-fix.yml': []
     '.github/workflows/claude-review.yml': []
     '.github/workflows/dependabot-automerge.yml':
         - 'actions/create-github-app-token@v3.4.0'
