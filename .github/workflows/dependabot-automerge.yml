@@ -33,6 +33,7 @@ on:
       - "Build distributions"
       - "Docs"
       - "Claude Review"
+      - "Claude Fix"
       - "Verify lockfile"
     types: [completed]
 
