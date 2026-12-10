@@ -42,3 +42,11 @@ repos:
     hooks:
       - id: blacken-docs
         args: [-l, "100"]
+
+  # reST mistakes that Sphinx renders wrong without a warning: a role without
+  # backticks, a link missing its trailing `_`, Markdown-style `x` or ```x```.
+  - repo: https://github.com/sphinx-contrib/sphinx-lint
+    rev: v1.1.0
+    hooks:
+      - id: sphinx-lint
+        args: [--enable, "default-role,triple-backticks"]
