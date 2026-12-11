@@ -407,6 +407,10 @@ class ArrowModel(BaseModel):
         # populated model_fields, unlike __init_subclass__ which fires
         # before field resolution.
         cls._arrow_converter = ArrowModelConverter(cls, validate=False)
+        # Built here too rather than on first use: a lazily cached attribute would
+        # be found on the parent class through the MRO, and a subclass would then
+        # convert with its parent's converter.
+        cls._arrow_converter_validated = ArrowModelConverter(cls, validate=True)
 
     @classmethod
     def convert(cls, data: ArrowData, *, validate: bool = False) -> list[Self]:
@@ -429,11 +433,8 @@ class ArrowModel(BaseModel):
             ValueError: If the Arrow schema is missing a required field, a
                 struct array has null rows, or reading the source fails.
         """
-        if validate:
-            if not hasattr(cls, "_arrow_converter_validated"):
-                cls._arrow_converter_validated = ArrowModelConverter(cls, validate=True)
-            return cls._arrow_converter_validated.convert(data)  # type: ignore[return-value]
-        return cls._arrow_converter.convert(data)  # type: ignore[return-value]
+        converter = cls._arrow_converter_validated if validate else cls._arrow_converter
+        return converter.convert(data)  # type: ignore[return-value]
 
     @classmethod
     def iter(cls, data: ArrowData, *, validate: bool = False) -> Iterator[Self]:
@@ -459,12 +460,8 @@ class ArrowModel(BaseModel):
             ValueError: If the Arrow schema is missing a required field, a
                 struct array has null rows, or reading the source fails.
         """
-        if validate:
-            if not hasattr(cls, "_arrow_converter_validated"):
-                cls._arrow_converter_validated = ArrowModelConverter(cls, validate=True)
-            yield from cls._arrow_converter_validated.iter(data)  # type: ignore[misc]
-        else:
-            yield from cls._arrow_converter.iter(data)  # type: ignore[misc]
+        converter = cls._arrow_converter_validated if validate else cls._arrow_converter
+        yield from converter.iter(data)  # type: ignore[misc]
 
 
 def model_convert(
