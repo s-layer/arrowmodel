@@ -15,6 +15,8 @@ from arrowmodel import _core as _core
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pydantic.fields import FieldInfo
+
 
 class ArrowArrayExportable(Protocol):
     """Anything exporting one Arrow array via the PyCapsule Interface (e.g. a RecordBatch)."""
@@ -53,6 +55,7 @@ __all__ = [
     "_build_field_map",
     "_construct_plan",
     "_get_nested_model",
+    "_struct_child_models",
     "_core",
 ]
 
@@ -111,6 +114,41 @@ def _is_mapping_annotation(annotation: Any) -> bool:
 
 _BASE_MODEL_CONSTRUCT: Any = BaseModel.__dict__["model_construct"].__func__
 
+
+def _key_candidates(name: str, field: FieldInfo) -> Iterator[str | AliasPath]:
+    """
+    The keyword names ``model_construct`` tries for one field, in its order.
+
+    The alias, then each validation alias (an ``AliasPath`` matches on the
+    values rather than the name), then the field name.
+    """
+    if field.alias is not None:
+        yield field.alias
+    va = field.validation_alias
+    if va is not None:
+        yield from va.choices if isinstance(va, AliasChoices) else [va]
+    yield name
+
+
+def _struct_child_models(
+    model_class: type[BaseModel], keys: list[str]
+) -> list[type[BaseModel] | None]:
+    """
+    The nested model for each Arrow Struct field, matched to a model field by name.
+
+    Each key goes to the field ``model_construct`` would give it (see
+    :func:`_key_candidates`), so a Struct field named after an alias finds its
+    model. ``None`` where no field matches or the field holds no model.
+    """
+    remaining = {key: index for index, key in enumerate(keys)}
+    models: list[type[BaseModel] | None] = [None] * len(keys)
+    for name, field in model_class.__pydantic_fields__.items():
+        for candidate in _key_candidates(name, field):
+            if isinstance(candidate, str) and candidate in remaining:
+                models[remaining.pop(candidate)] = _get_nested_model(field.annotation)
+                break
+    return models
+
 _ConstructPlan = tuple[list[tuple[str, int, Any]], bool, bool]
 """``(slots, extra_allow, post_init)`` -- see :func:`_construct_plan`."""
 
@@ -154,20 +192,12 @@ def _construct_plan(model_class: type[BaseModel], keys: list[str]) -> _Construct
     slots: list[tuple[str, int, Any]] = []
     for name, field in model_class.__pydantic_fields__.items():
         index: int | None = None
-        if field.alias is not None and field.alias in remaining:
-            index = remaining.pop(field.alias)
-        va = field.validation_alias
-        if index is None and va is not None:
-            choices = va.choices if isinstance(va, AliasChoices) else [va]
-            for alias in choices:
-                if isinstance(alias, str):
-                    if alias in remaining:
-                        index = remaining.pop(alias)
-                        break
-                else:
-                    return None  # AliasPath: the match depends on the values
-        if index is None and name in remaining:
-            index = remaining.pop(name)
+        for candidate in _key_candidates(name, field):
+            if not isinstance(candidate, str):
+                return None  # AliasPath: the match depends on the values
+            if candidate in remaining:
+                index = remaining.pop(candidate)
+                break
         if index is not None:
             slots.append((name, index, None))
         elif not field.is_required():

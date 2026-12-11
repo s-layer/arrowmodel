@@ -139,7 +139,7 @@ pub enum ModelPlan {
 
 /// Build the [`ModelPlan`] for a column subtree once, resolving the nested
 /// Pydantic model class for every Struct via a single walk. This is the only
-/// place that calls into Python (`arrowmodel._get_nested_model`); the row loop
+/// place that calls into Python (`arrowmodel._struct_child_models`); the row loop
 /// then reuses the result.
 ///
 /// `nested_model` is the model threaded in from the enclosing annotation (the
@@ -155,35 +155,24 @@ fn build_model_plan(
                 .ok_or_else(|| struct_no_model_err(fields))?
                 .clone_ref(py);
 
-            // Introspect the nested model class once to resolve each field's
-            // child model (import + attribute access happen a single time here,
-            // not per row).
-            let arrowmodel = py.import("arrowmodel")?;
-            let get_nested_model_fn = arrowmodel.getattr("_get_nested_model")?;
-            let model_fields = model_cls.bind(py).getattr("model_fields")?;
-
-            let mut children: Vec<ModelPlan> = Vec::with_capacity(fields.len());
-            for field in fields.iter() {
-                let child_nested_model: Option<PyObject> =
-                    if let Ok(field_info) = model_fields.get_item(field.name()) {
-                        let annotation = field_info.getattr("annotation")?;
-                        let result = get_nested_model_fn.call1((annotation,))?;
-                        if result.is_none() {
-                            None
-                        } else {
-                            Some(result.unbind())
-                        }
-                    } else {
-                        None
-                    };
-                children.push(build_model_plan(
-                    py,
-                    field.data_type(),
-                    child_nested_model.as_ref(),
-                )?);
-            }
-            // Resolve how to build instances from this Struct's fields once.
+            // Resolve each field's child model once (one Python call here, not
+            // per row), matching the Arrow field names to model fields by alias
+            // as model_construct does.
             let keys: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+            let child_models: Vec<Option<PyObject>> = py
+                .import("arrowmodel")?
+                .getattr("_struct_child_models")?
+                .call1((model_cls.bind(py), keys.clone()))?
+                .extract()?;
+
+            let children = fields
+                .iter()
+                .zip(&child_models)
+                .map(|(field, child_model)| {
+                    build_model_plan(py, field.data_type(), child_model.as_ref())
+                })
+                .collect::<PyResult<Vec<ModelPlan>>>()?;
+            // Resolve how to build instances from this Struct's fields once.
             let constructor = Arc::new(ModelConstructor::new(py, model_cls.bind(py), &keys)?);
             Ok(ModelPlan::Struct {
                 constructor,

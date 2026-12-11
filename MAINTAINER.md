@@ -122,7 +122,7 @@ arrowmodel/
 
 1. Python calls `ArrowModelConverter.convert(data)` or `ArrowModel.convert(data)` (or `iter`).
 2. Python opens the input with `_core.ArrowInput(data)` (`stream.rs`). It accepts anything exporting `__arrow_c_array__` (a RecordBatch or struct array) or `__arrow_c_stream__` (a Table, RecordBatchReader, Polars DataFrame, nanoarrow stream) via pyo3-arrow's Arrow C Data Interface, and raises `TypeError` for anything else. Both are read as struct arrays (not through pyo3-arrow's RecordBatch import, which panics on, or for streams drops, null rows), so a null row raises `ValueError`. The stream is opened once, so a one-shot reader is read once, and each read runs with the GIL released.
-3. Python resolves the Arrow schema (`ArrowInput.fields()`) to Pydantic field specs (column index, field name, nested model class) before any batch is read.
+3. Python resolves the Arrow schema (`ArrowInput.fields()`) to field specs (column index, column name, nested model class) before any batch is read. Rows are keyed by column name, so both paths resolve aliases the way Pydantic does.
 4. `convert` calls `ArrowInput.convert_all()`; `iter` calls `ArrowInput.convert_next()` once per batch, so a stream is read lazily.
 5. Rust iterates rows, extracting values from each column based on Arrow DataType.
 6. **Fast path:** `_construct_plan()` (Python) resolves once which value goes to which field, as `model_construct(**kwargs)` would; Rust then builds each instance directly (`construct.rs`). Models that override `model_construct`, or whose matching depends on values (`AliasPath`, unmatched keys with `extra="allow"` or a post-init hook), fall back to calling `model_construct` per row.
@@ -134,7 +134,7 @@ arrowmodel/
 - **Column extraction in Rust:** The inner loop over Arrow buffers is in Rust for speed. Python handles schema resolution and Pydantic API calls.
 - **pyo3-arrow for FFI:** Uses pyo3-arrow (not arrow-pyarrow) for Arrow C Data Interface support, which accepts any PyCapsule-compatible input.
 - **Field map compiled once:** `_build_field_map()` runs at converter init, producing a `{arrow_column: pydantic_field}` dict. This avoids per-batch alias resolution.
-- **Nested model detection at init:** `_get_nested_model()` inspects field annotations once and passes nested model classes to Rust for recursive struct conversion.
+- **Nested model detection at init:** `_get_nested_model()` inspects field annotations once and passes nested model classes to Rust for recursive struct conversion. Inside a Struct, `_struct_child_models()` matches each Arrow field to a model field the way `model_construct` does (alias, validation alias, then name) before looking up its model.
 
 ## CI/CD Process
 
