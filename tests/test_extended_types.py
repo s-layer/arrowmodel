@@ -271,6 +271,59 @@ class TestTime64:
 
 
 # ---------------------------------------------------------------------------
+# Out-of-range temporal values
+# ---------------------------------------------------------------------------
+
+
+_I64_MAX = 2**63 - 1
+
+# Each storage value is outside what Python (or chrono) can represent for the type.
+_OUT_OF_RANGE: dict[str, tuple[pa.Array[Any], Any]] = {
+    "timestamp": (pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s")), datetime.datetime),
+    "timestamp_tz": (
+        pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s", tz="Europe/Paris")),
+        datetime.datetime,
+    ),
+    "timestamp_utc": (
+        pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s", tz="UTC")),
+        datetime.datetime,
+    ),
+    "date32": (pa.array([2**31 - 1], pa.int32()).view(pa.date32()), datetime.date),
+    "date64": (pa.array([_I64_MAX], pa.int64()).view(pa.date64()), datetime.datetime),
+    "duration": (pa.array([_I64_MAX], pa.int64()).view(pa.duration("s")), datetime.timedelta),
+    "time32_s_past_midnight": (
+        pa.array([1_000_000], pa.int32()).view(pa.time32("s")),
+        datetime.time,
+    ),
+    "time32_ms_negative": (pa.array([-1], pa.int32()).view(pa.time32("ms")), datetime.time),
+    "time64_us_24h": (
+        pa.array([86_400_000_000], pa.int64()).view(pa.time64("us")),
+        datetime.time,
+    ),
+    "time64_ns_past_midnight": (
+        pa.array([1_000_000 * 10**9], pa.int64()).view(pa.time64("ns")),
+        datetime.time,
+    ),
+}
+
+
+class TestOutOfRangeTemporal:
+    """A non-null temporal value that can't be represented raises; it never becomes None."""
+
+    @pytest.mark.parametrize("validate", [False, True])
+    @pytest.mark.parametrize("case", list(_OUT_OF_RANGE))
+    def test_raises(self, case: str, validate: bool) -> None:
+        array, annotation = _OUT_OF_RANGE[case]
+
+        class Model(BaseModel):
+            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+
+        batch = pa.record_batch({"value": array})
+        with pytest.raises(ValueError, match="out of range"):
+            ArrowModelConverter(Model, validate=validate).convert(batch)
+
+
+# ---------------------------------------------------------------------------
 # Binary tests
 # ---------------------------------------------------------------------------
 
