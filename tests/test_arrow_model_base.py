@@ -220,6 +220,37 @@ class TestArrowModel:
         assert all(isinstance(i, SimpleUser) for i in items)
 
 
+class TestValidatedConverterPerSubclass:
+    """Each subclass converts to its own type on the validated path, whatever the call order."""
+
+    @staticmethod
+    def _classes() -> tuple[type[ArrowModel], type[ArrowModel]]:
+        # Defined per test, so no other test has already cached a converter on them.
+        class Parent(ArrowModel):
+            id: int
+
+        class Child(Parent):
+            role: str
+
+        return Parent, Child
+
+    def test_convert_after_parent(self) -> None:
+        parent, child = self._classes()
+        batch = pa.record_batch({"id": pa.array([1]), "role": pa.array(["admin"])})
+        parent.convert(batch, validate=True)
+        results = child.convert(batch, validate=True)
+        assert type(results[0]) is child
+        assert results[0].model_dump() == {"id": 1, "role": "admin"}
+
+    def test_iter_after_parent(self) -> None:
+        parent, child = self._classes()
+        batch = pa.record_batch({"id": pa.array([1]), "role": pa.array(["admin"])})
+        list(parent.iter(batch, validate=True))
+        items = list(child.iter(batch, validate=True))
+        assert type(items[0]) is child
+        assert items[0].model_dump() == {"id": 1, "role": "admin"}
+
+
 class FieldlessModel(ArrowModel):
     """An ArrowModel subclass with no fields."""
 
