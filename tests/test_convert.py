@@ -807,9 +807,11 @@ class TestTemporalTypes:
             }
         )
         results = ArrowModelConverter(TimestampModel).convert(batch)
-        assert results[0].created_at is not None
-        assert results[0].created_at.tzinfo is not None
-        assert results[0].created_at.tzname() is not None
+        created_at = cast("TimestampModel", results[0]).created_at
+        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
+        assert created_at is not None
+        assert created_at.tzinfo == ZoneInfo("UTC")
+        assert created_at.utcoffset() == datetime.timedelta(0)
 
     def test_timestamp_aware_iana(self, timestamp_tz_batch: pa.RecordBatch) -> None:
         """TEMP-03: Timestamp with IANA timezone preserves both the zone and the instant."""
@@ -909,11 +911,8 @@ class TestTemporalTypes:
     def test_nanosecond_truncation(self, timestamp_ns_batch: pa.RecordBatch) -> None:
         """TEMP-05: Nanosecond timestamp truncates to microsecond precision."""
         results = ArrowModelConverter(TimestampModel).convert(timestamp_ns_batch)
-        assert len(results) == 1
-        assert isinstance(results[0].created_at, datetime.datetime)
-        # Nanosecond precision should be truncated -- no sub-microsecond data
-        dt = results[0].created_at
-        assert dt.microsecond < 1_000_000
+        # 1705312200123456789 ns: the trailing 789 ns are dropped, not rounded up.
+        assert [r.created_at for r in results] == [datetime.datetime(2024, 1, 15, 9, 50, 0, 123456)]
 
     def test_duration(self, duration_batch: pa.RecordBatch) -> None:
         """TEMP-04: Duration(us) produces datetime.timedelta values."""
@@ -1540,13 +1539,9 @@ class TestValidatedPath:
         )
         converter = ArrowModelConverter(ValidatedTimestampModel, validate=True)
         results = converter.convert(batch)
-        assert len(results) == 1
-        assert results[0].created_at is not None
-        assert results[0].created_at.year == 2024
-        assert results[0].created_at.month == 1
-        assert results[0].created_at.day == 15
-        assert results[0].created_at.hour == 10
-        assert results[0].created_at.minute == 30
+        assert [r.created_at for r in results] == [
+            datetime.datetime(2024, 1, 15, 10, 30, 0, 123456)
+        ]
 
     def test_validated_timestamp_aware(self) -> None:
         """VALID-02: validate=True with tz-aware Timestamp produces aware datetime."""
@@ -1561,8 +1556,10 @@ class TestValidatedPath:
         converter = ArrowModelConverter(ValidatedTimestampModel, validate=True)
         results = converter.convert(batch)
         assert len(results) == 1
-        assert results[0].created_at is not None
-        assert results[0].created_at.tzinfo is not None
+        created_at = cast("ValidatedTimestampModel", results[0]).created_at
+        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
+        assert created_at is not None
+        assert created_at.utcoffset() == datetime.timedelta(0)
 
     def test_validated_duration(self) -> None:
         """VALID-02: validate=True with Duration produces correct timedelta."""
