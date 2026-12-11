@@ -48,7 +48,7 @@ pub enum ColumnExtractor<'a> {
     Date32(&'a arrow_array::Date32Array),
     TimestampNaive(&'a dyn Array, TimeUnit),
     /// The zone object, and whether the zone is UTC (the validated path then
-    /// formats the instant in Rust; see `to_json_value`).
+    /// formats the instant in Rust; see `aware_datetime_json`).
     TimestampAware(&'a dyn Array, TimeUnit, PyObject, bool),
     Duration(&'a dyn Array, TimeUnit),
     // Complex types
@@ -237,7 +237,7 @@ fn struct_no_model_err(fields: &arrow_schema::Fields) -> PyErr {
 /// Returns a ColumnExtractor variant for efficient per-row value extraction.
 ///
 /// Dictionary columns should be pre-unpacked before calling this function.
-/// See `unpack_dictionary_columns` in lib.rs.
+/// See `unpack_columns` in lib.rs.
 ///
 /// `nested_model` is `Some(model_cls)` when the column is a Struct that should
 /// produce a nested Pydantic model instance. `None` for all other column types.

@@ -1,19 +1,9 @@
 """
-Tests for Phase 6: Extended Arrow type support.
+Tests for the extended Arrow types.
 
-Covers requirement IDs:
-- EXT-FLOAT16: Float16 -> float
-- EXT-DEC128: Decimal128 -> Decimal
-- EXT-DEC256: Decimal256 -> Decimal
-- EXT-DEC32: Decimal32 -> Decimal
-- EXT-DEC64: Decimal64 -> Decimal
-- EXT-DATE64: Date64 -> datetime
-- EXT-TIME32: Time32 -> time
-- EXT-TIME64: Time64 -> time
-- EXT-BINARY: Binary/LargeBinary -> bytes
-- EXT-FSBINARY: FixedSizeBinary -> bytes
-- EXT-UTF8VIEW: Utf8View -> str
-- EXT-BINVIEW: BinaryView -> bytes
+Float16, Decimal32/64/128/256, Date64, Time32/Time64, Binary, LargeBinary,
+FixedSizeBinary, Utf8View, BinaryView, intervals, FixedSizeList, Map,
+run-end encoded and union columns.
 """
 
 from __future__ import annotations
@@ -408,12 +398,7 @@ class TestBinaryView:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for all new types
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Pydantic models for Plan 02 types
+# Models for interval, container, and union types
 # ---------------------------------------------------------------------------
 
 
@@ -457,7 +442,7 @@ class TestInterval:
 
 
 # ---------------------------------------------------------------------------
-# IntervalYearMonth tests (DEBT-01)
+# IntervalYearMonth tests
 # ---------------------------------------------------------------------------
 
 
@@ -481,7 +466,7 @@ class TestIntervalYearMonth:
 
 
 # ---------------------------------------------------------------------------
-# IntervalDayTime tests (DEBT-01)
+# IntervalDayTime tests
 # ---------------------------------------------------------------------------
 
 
@@ -610,7 +595,7 @@ class TestRunEndEncoded:
         assert results[4].name == "ccc"
 
     def test_ree_table_values(self, ree_batch: pa.RecordBatch) -> None:
-        """REE via Table input (convert_table path) also works after bug fix."""
+        """REE columns in a Table input are unpacked too."""
         table = pa.Table.from_batches([ree_batch])
         converter = ArrowModelConverter(NameModel)
         results = converter.convert(table)
@@ -671,7 +656,7 @@ class TestUnion:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for Plan 02 container types
+# Validated path: interval, container, and union types
 # ---------------------------------------------------------------------------
 
 
@@ -718,7 +703,7 @@ class TestValidatedContainerTypes:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for all Plan 01 scalar types
+# Validated path: extended scalar types
 # ---------------------------------------------------------------------------
 
 

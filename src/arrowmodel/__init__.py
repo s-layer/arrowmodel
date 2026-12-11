@@ -149,6 +149,7 @@ def _struct_child_models(
                 break
     return models
 
+
 _ConstructPlan = tuple[list[tuple[str, int, Any]], bool, bool]
 """``(slots, extra_allow, post_init)`` -- see :func:`_construct_plan`."""
 
@@ -214,15 +215,14 @@ def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
     """
     Build ``{arrow_column_name: pydantic_field_name}`` mapping.
 
-    Resolution priority (ALIAS-01): validation_alias > alias > field_name.
-    Raises NotImplementedError for AliasPath, AliasChoices (ALIAS-03).
-    Raises NotImplementedError for AliasGenerator on model config (ALIAS-03).
-    When populate_by_name or validate_by_name is enabled (ALIAS-02),
-    both alias and field name are accepted for column lookup.
+    Resolution priority: validation_alias > alias > field_name.
+    Raises NotImplementedError for AliasPath, AliasChoices, and an
+    AliasGenerator on the model config.
+    When populate_by_name or validate_by_name is enabled, both alias and
+    field name are accepted for column lookup.
     """
     config = model_class.model_config
 
-    # ALIAS-03: Reject AliasGenerator on model config
     alias_gen = config.get("alias_generator")
     if alias_gen is not None:
         raise NotImplementedError(
@@ -235,7 +235,6 @@ def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
     for field_name, field_info in model_class.model_fields.items():
         va = field_info.validation_alias
         if va is not None:
-            # ALIAS-03: Reject AliasPath / AliasChoices
             if isinstance(va, (AliasPath, AliasChoices)):
                 raise NotImplementedError(
                     f"Field {field_name!r} uses {type(va).__name__} as "
@@ -249,7 +248,6 @@ def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
 
         field_map[lookup_name] = field_name
 
-    # ALIAS-02: populate_by_name / validate_by_name support
     accept_by_name = config.get("validate_by_name", False) or config.get("populate_by_name", False)
     if accept_by_name:
         for field_name in model_class.model_fields:
@@ -267,16 +265,12 @@ class ArrowModelConverter:
     Cross-references Arrow schema against Pydantic model fields at
     construction time (alias-aware field map built once) and at convert()
     time (column indices resolved per-batch schema).  The default fast path
-    builds instances with ``model_construct`` semantics (no validation).
+    builds instances with ``model_construct`` semantics (no validation);
+    ``validate=True`` validates each row with ``model_validate_json``.
 
-    Per SCHEMA-01: Cross-references Arrow schema against Pydantic model fields.
-    Per SCHEMA-02: Schema mapping compiled once at init, reused across batches.
-    Per SCHEMA-03: ValueError raised at convert() for missing required fields.
-    Per SCHEMA-04: Extra Arrow columns silently ignored.
-    Per ALIAS-01: validation_alias > alias > field_name priority.
-    Per ALIAS-02: populate_by_name / validate_by_name support.
-    Per ALIAS-03: AliasPath, AliasChoices, AliasGenerator raise NotImplementedError.
-    Per API-01: Constructor accepts model class and optional validate flag.
+    Extra Arrow columns are ignored. A missing required field raises
+    ``ValueError`` at convert() time. ``AliasPath``, ``AliasChoices`` and an
+    ``AliasGenerator`` raise ``NotImplementedError`` here, at construction.
     """
 
     def __init__(
@@ -287,7 +281,6 @@ class ArrowModelConverter:
     ) -> None:
         self._model_class = model_class
         self._validate = validate
-        # SCHEMA-01, SCHEMA-02, ALIAS-01: Build alias-aware field map once at init
         self._field_map: dict[str, str] = _build_field_map(model_class)
 
     def _resolve_columns(
@@ -309,8 +302,8 @@ class ArrowModelConverter:
         the Pydantic field's annotation is a BaseModel subclass (for Struct
         column conversion).
 
-        Raises ValueError for missing required columns (SCHEMA-03).
-        Extra Arrow columns are silently ignored (SCHEMA-04).
+        Raises ValueError for missing required columns.
+        Extra Arrow columns are silently ignored.
 
         When populate_by_name / validate_by_name is enabled, the field_map
         may contain multiple lookup names mapping to the same Pydantic field.
@@ -375,14 +368,12 @@ class ArrowModelConverter:
         """
         Convert Arrow data to a list of Pydantic model instances.
 
-        Per API-02: Returns list[Model].
-        Per INPUT-01: Accepts a RecordBatch (anything exporting ``__arrow_c_array__``).
-        Per INPUT-02: Accepts a Table, RecordBatchReader, Polars DataFrame or other
-        Arrow stream (anything exporting ``__arrow_c_stream__``); a one-shot
-        stream such as a RecordBatchReader is consumed.
-        Per SCHEMA-03: Raises ValueError when required fields cannot be matched.
-        Per SCHEMA-04: Extra Arrow columns silently ignored.
-        Raises TypeError for anything that is not Arrow record-batch data.
+        Accepts a RecordBatch (anything exporting ``__arrow_c_array__``), or a
+        Table, RecordBatchReader, Polars DataFrame or other Arrow stream
+        (anything exporting ``__arrow_c_stream__``); a one-shot stream such as
+        a RecordBatchReader is consumed. Extra Arrow columns are ignored.
+        Raises ValueError when required fields cannot be matched, and
+        TypeError for anything that is not Arrow record-batch data.
         """
         source = _core.ArrowInput(data)
         field_specs = self._resolve_columns(source.fields())
@@ -396,8 +387,6 @@ class ArrowModelConverter:
         instances is materialised at once; a RecordBatchReader or other stream
         is read batch by batch as you iterate. For a single RecordBatch,
         behaviour is equivalent to iterating over convert() results.
-
-        Per API-04: Iterator/generator API for lazy model yielding.
         """
         source = _core.ArrowInput(data)
         field_specs = self._resolve_columns(source.fields())
@@ -510,9 +499,6 @@ def model_convert(
     Convenience function that creates a temporary ArrowModelConverter
     and calls convert(). For repeated conversions of the same model,
     prefer creating an ArrowModelConverter instance and reusing it.
-
-    Per API-03: Convenience one-shot function.
-    Per DEBT-04: Accepts validate parameter for API symmetry with model_iter.
     """
     converter = ArrowModelConverter(model_class, validate=validate)
     return converter.convert(data)
@@ -530,8 +516,6 @@ def model_iter(
     Convenience function that creates a temporary ArrowModelConverter
     and calls iter(). For repeated conversions of the same model,
     prefer creating an ArrowModelConverter instance and reusing it.
-
-    Per API-04: Iterator/generator API for lazy model yielding.
     """
     converter = ArrowModelConverter(model_class, validate=validate)
     yield from converter.iter(data)

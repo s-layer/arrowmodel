@@ -101,8 +101,8 @@ pub(crate) fn make_constructor(
 /// `model_cls.model_construct(**kwargs)` would build it, without calling the
 /// Python-level `model_construct` (see construct.rs). Without one (validated
 /// path) each row is serialised to JSON with serde_json and passed to
-/// `model_cls.model_validate_json` (VALID-02), so invalid data raises Pydantic's
-/// ValidationError (VALID-03).
+/// `model_cls.model_validate_json`, so invalid data raises Pydantic's
+/// ValidationError.
 pub(crate) fn convert_batch(
     py: Python<'_>,
     rb: &RecordBatch,

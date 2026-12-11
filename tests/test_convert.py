@@ -1,17 +1,8 @@
 """
 Conversion correctness tests.
 
-Covers Phase 2-4 requirement IDs:
-- SCHEMA-01, SCHEMA-02: Schema cross-referencing
-- TYPE-01 through TYPE-05: Primitive type conversions
-- NULL-01 through NULL-03: Null handling
-- FAST-01: model_construct (no validation)
-- FAST-03: Direct Arrow buffer extraction
-- INPUT-01: RecordBatch input
-- API-01, API-02: Public API contract
-- TEMP-01 through TEMP-05: Temporal type conversions
-- CPLX-04: Dictionary array decoding
-- CPLX-05: Null type handling
+Covers schema matching and aliases, primitive, temporal, dictionary, null,
+list and struct types, the validated path, and the convert/iter API.
 """
 
 from __future__ import annotations
@@ -80,10 +71,10 @@ class NullableModel(BaseModel):
 
 
 class TestSchemaMapping:
-    """Tests for SCHEMA-01 and SCHEMA-02: Arrow schema <-> Pydantic model cross-referencing."""
+    """Tests for Arrow schema <-> Pydantic model cross-referencing."""
 
     def test_matches_arrow_columns_to_model_fields(self, mixed_batch: pa.RecordBatch) -> None:
-        """SCHEMA-01: Converter maps Arrow column names to Pydantic model fields."""
+        """Converter maps Arrow column names to Pydantic model fields."""
         converter = ArrowModelConverter(MixedModel)
         results = converter.convert(mixed_batch)
         assert len(results) == 3
@@ -93,14 +84,14 @@ class TestSchemaMapping:
         assert results[0].active is True
 
     def test_raises_on_missing_field(self) -> None:
-        """SCHEMA-01: ValueError when Arrow schema lacks a required model field."""
+        """ValueError when Arrow schema lacks a required model field."""
         batch = pa.record_batch({"x": [1, 2, 3]})
         converter = ArrowModelConverter(MixedModel)
         with pytest.raises(ValueError, match="missing required columns"):
             converter.convert(batch)
 
     def test_mapping_reuse_across_batches(self, mixed_batch: pa.RecordBatch) -> None:
-        """SCHEMA-02: Converter can be reused across multiple batches."""
+        """Converter can be reused across multiple batches."""
         converter = ArrowModelConverter(MixedModel)
         results1 = converter.convert(mixed_batch)
         results2 = converter.convert(mixed_batch)
@@ -111,10 +102,10 @@ class TestSchemaMapping:
 
 
 class TestPrimitiveTypes:
-    """Tests for TYPE-01 through TYPE-05: Primitive Arrow type conversions."""
+    """Tests for primitive Arrow type conversions."""
 
     def test_int_types(self, int_batch: pa.RecordBatch) -> None:
-        """TYPE-01: Int8, Int16, Int32, Int64 -> Python int."""
+        """Int8, Int16, Int32, Int64 -> Python int."""
         converter = ArrowModelConverter(IntModel)
         results = converter.convert(int_batch)
         assert results[0].i8 == 1
@@ -128,7 +119,7 @@ class TestPrimitiveTypes:
             assert isinstance(result.i64, int)
 
     def test_uint_types(self, uint_batch: pa.RecordBatch) -> None:
-        """TYPE-02: UInt8, UInt16, UInt32, UInt64 -> Python int."""
+        """UInt8, UInt16, UInt32, UInt64 -> Python int."""
         converter = ArrowModelConverter(UIntModel)
         results = converter.convert(uint_batch)
         assert results[2].u8 == 255
@@ -141,7 +132,7 @@ class TestPrimitiveTypes:
             assert isinstance(result.u64, int)
 
     def test_float_types(self, float_batch: pa.RecordBatch) -> None:
-        """TYPE-03: Float32, Float64 -> Python float."""
+        """Float32, Float64 -> Python float."""
         converter = ArrowModelConverter(FloatModel)
         results = converter.convert(float_batch)
         assert results[0].f32 == pytest.approx(1.5)
@@ -154,7 +145,7 @@ class TestPrimitiveTypes:
             assert isinstance(result.f64, float)
 
     def test_bool_type(self, bool_batch: pa.RecordBatch) -> None:
-        """TYPE-04: Boolean -> Python bool (not truthy ints)."""
+        """Boolean -> Python bool (not truthy ints)."""
         converter = ArrowModelConverter(BoolModel)
         results = converter.convert(bool_batch)
         assert results[0].flag is True
@@ -165,7 +156,7 @@ class TestPrimitiveTypes:
             assert type(result.flag) is bool
 
     def test_string_types(self, string_batch: pa.RecordBatch) -> None:
-        """TYPE-05: Utf8 -> Python str."""
+        """Utf8 -> Python str."""
         converter = ArrowModelConverter(StringModel)
         results = converter.convert(string_batch)
         assert results[0].name == "alice"
@@ -177,10 +168,10 @@ class TestPrimitiveTypes:
 
 
 class TestNullHandling:
-    """Tests for NULL-01 through NULL-03: Null detection and handling."""
+    """Tests for null detection and handling."""
 
     def test_null_produces_none(self, nullable_batch: pa.RecordBatch) -> None:
-        """NULL-01, NULL-02: Null values produce None in model instances."""
+        """Null values produce None in model instances."""
         converter = ArrowModelConverter(NullableModel)
         results = converter.convert(nullable_batch)
         assert results[1].name is None
@@ -188,7 +179,7 @@ class TestNullHandling:
         assert results[0].name == "alice"
 
     def test_non_null_values_correct(self, nullable_batch: pa.RecordBatch) -> None:
-        """NULL-03: Non-null values are correctly extracted alongside nulls."""
+        """Non-null values are correctly extracted alongside nulls."""
         converter = ArrowModelConverter(NullableModel)
         results = converter.convert(nullable_batch)
         assert results[0].id == 1
@@ -197,7 +188,7 @@ class TestNullHandling:
         assert results[2].score == 7.5
 
     def test_all_null_column(self, all_null_batch: pa.RecordBatch) -> None:
-        """NULL-02: Entirely null columns produce all None values."""
+        """Entirely null columns produce all None values."""
         converter = ArrowModelConverter(NullableModel)
         results = converter.convert(all_null_batch)
         assert len(results) == 2
@@ -210,20 +201,20 @@ class TestNullHandling:
 
 
 class TestAPI:
-    """Tests for API-01, API-02, INPUT-01: Public API contract."""
+    """Tests for the public API contract."""
 
     def test_constructor_accepts_model_class(self) -> None:
-        """API-01: ArrowModelConverter(Model) constructor works."""
+        """ArrowModelConverter(Model) constructor works."""
         converter = ArrowModelConverter(MixedModel)
         assert converter is not None
 
     def test_constructor_accepts_validate_flag(self) -> None:
-        """API-01: ArrowModelConverter(Model, validate=True) constructor works."""
+        """ArrowModelConverter(Model, validate=True) constructor works."""
         converter = ArrowModelConverter(MixedModel, validate=True)
         assert converter is not None
 
     def test_convert_returns_list(self, mixed_batch: pa.RecordBatch) -> None:
-        """API-02, INPUT-01: convert() returns list[Model] from RecordBatch."""
+        """convert() returns list[Model] from RecordBatch."""
         results = ArrowModelConverter(MixedModel).convert(mixed_batch)
         assert isinstance(results, list)
         assert len(results) == 3
@@ -263,7 +254,7 @@ class TestUnsupportedInput:
 
 
 class TestEndToEnd:
-    """Integration tests for FAST-03: End-to-end conversion correctness."""
+    """Integration tests for end-to-end conversion correctness."""
 
     def test_empty_batch(self) -> None:
         """Empty RecordBatch produces empty list."""
@@ -298,7 +289,7 @@ class TestEndToEnd:
         assert results[0].active is True
 
     def test_large_batch(self) -> None:
-        """FAST-03: Large batch (10k rows) converts correctly."""
+        """Large batch (10k rows) converts correctly."""
         n = 10_000
         batch = pa.record_batch(
             {
@@ -319,7 +310,7 @@ class TestEndToEnd:
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 test models for alias resolution and schema validation
+# Models for alias resolution and schema validation
 # ---------------------------------------------------------------------------
 
 
@@ -376,7 +367,7 @@ class OptionalFieldModel(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Task 1 RED: Tests for _build_field_map and _resolve_columns
+# _build_field_map and _resolve_columns
 # ---------------------------------------------------------------------------
 
 
@@ -473,7 +464,7 @@ class TestResolveColumns:
 
 
 # ---------------------------------------------------------------------------
-# Task 2: End-to-end alias resolution and schema validation tests
+# End-to-end alias resolution and schema validation
 # ---------------------------------------------------------------------------
 
 
@@ -482,7 +473,7 @@ class TestAliasResolution:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_validation_alias_priority(self, validate: bool) -> None:
-        """ALIAS-01: validation_alias str field matches Arrow column."""
+        """validation_alias str field matches Arrow column."""
         batch = pa.record_batch({"userId": [1, 2], "displayName": ["a", "b"]})
         results = ArrowModelConverter(ValidationAliasModel, validate=validate).convert(batch)
         assert len(results) == 2
@@ -493,7 +484,7 @@ class TestAliasResolution:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_alias_fallback(self, validate: bool) -> None:
-        """ALIAS-01: alias (no validation_alias) matches Arrow column."""
+        """Alias (no validation_alias) matches Arrow column."""
         batch = pa.record_batch({"userId": [1, 2], "displayName": ["a", "b"]})
         results = ArrowModelConverter(AliasModel, validate=validate).convert(batch)
         assert results[0].user_id == 1
@@ -501,14 +492,14 @@ class TestAliasResolution:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_field_name_fallback(self, validate: bool) -> None:
-        """ALIAS-01: field_name used when no aliases."""
+        """field_name used when no aliases."""
         batch = pa.record_batch({"id": [1], "name": ["x"], "score": [1.0], "active": [True]})
         results = ArrowModelConverter(MixedModel, validate=validate).convert(batch)
         assert results[0].id == 1
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_mixed_alias_types(self, validate: bool) -> None:
-        """ALIAS-01: validation_alias, alias, and field_name all work together."""
+        """validation_alias, alias, and field_name all work together."""
         batch = pa.record_batch({"userId": [1], "displayName": ["a"], "email": ["x@y.z"]})
         results = ArrowModelConverter(MixedAliasModel, validate=validate).convert(batch)
         assert results[0].user_id == 1
@@ -517,7 +508,7 @@ class TestAliasResolution:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_populate_by_name(self, validate: bool) -> None:
-        """ALIAS-02: populate_by_name=True accepts both alias and field_name."""
+        """populate_by_name=True accepts both alias and field_name."""
         # With alias column name
         batch_alias = pa.record_batch({"userId": [1, 2]})
         results = ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch_alias)
@@ -530,7 +521,7 @@ class TestAliasResolution:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_validate_by_name(self, validate: bool) -> None:
-        """ALIAS-02: validate_by_name=True accepts both alias and field_name."""
+        """validate_by_name=True accepts both alias and field_name."""
         batch_alias = pa.record_batch({"userId": [1, 2]})
         results = ArrowModelConverter(ValidateByNameModel, validate=validate).convert(batch_alias)
         assert results[0].user_id == 1
@@ -547,17 +538,17 @@ class TestAliasResolution:
         assert results[0].model_dump() == {"a": 1, "b": 2}
 
     def test_alias_path_raises(self) -> None:
-        """ALIAS-03: AliasPath raises NotImplementedError at init."""
+        """AliasPath raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasPath"):
             ArrowModelConverter(AliasPathModel)
 
     def test_alias_choices_raises(self) -> None:
-        """ALIAS-03: AliasChoices raises NotImplementedError at init."""
+        """AliasChoices raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasChoices"):
             ArrowModelConverter(AliasChoicesModel)
 
     def test_alias_generator_raises(self) -> None:
-        """ALIAS-03: AliasGenerator raises NotImplementedError at init."""
+        """AliasGenerator raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasGenerator"):
             ArrowModelConverter(AliasGeneratorModel)
 
@@ -566,7 +557,7 @@ class TestSchemaValidation:
     """End-to-end tests for schema validation behavior."""
 
     def test_missing_required_field_raises(self) -> None:
-        """SCHEMA-03: convert with batch missing required field raises ValueError."""
+        """Convert with batch missing required field raises ValueError."""
         batch = pa.record_batch({"id": [1, 2]})
         converter = ArrowModelConverter(MixedModel)
         with pytest.raises(ValueError, match="missing required columns"):
@@ -582,7 +573,7 @@ class TestSchemaValidation:
             converter.convert(batch)
 
     def test_optional_field_missing_uses_default(self) -> None:
-        """SCHEMA-03: Optional fields missing from Arrow use Pydantic defaults."""
+        """Optional fields missing from Arrow use Pydantic defaults."""
         batch = pa.record_batch({"id": [1, 2]})
         results = ArrowModelConverter(OptionalFieldModel).convert(batch)
         assert len(results) == 2
@@ -591,7 +582,7 @@ class TestSchemaValidation:
         assert results[0].score is None
 
     def test_extra_columns_ignored(self) -> None:
-        """SCHEMA-04: Extra Arrow columns not in model are silently ignored."""
+        """Extra Arrow columns not in model are silently ignored."""
         batch = pa.record_batch(
             {
                 "id": [1],
@@ -608,15 +599,15 @@ class TestSchemaValidation:
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 Plan 2: Table input, model_convert, and string interning tests (TDD RED)
+# Table input and model_convert
 # ---------------------------------------------------------------------------
 
 
 class TestTableInput:
-    """Tests for INPUT-02: Accept pyarrow Table as input."""
+    """Tests for accepting a pyarrow Table as input."""
 
     def test_table_conversion(self) -> None:
-        """INPUT-02: Table with single batch converts correctly."""
+        """Table with single batch converts correctly."""
         table = pa.table(
             {
                 "id": [1, 2, 3],
@@ -632,7 +623,7 @@ class TestTableInput:
         assert results[2].active is True
 
     def test_multi_batch_table(self) -> None:
-        """INPUT-02: Table with multiple batches processes all rows."""
+        """Table with multiple batches processes all rows."""
         batch1 = pa.record_batch(
             {"id": [1, 2], "name": ["a", "b"], "score": [1.0, 2.0], "active": [True, False]}
         )
@@ -654,7 +645,7 @@ class TestTableInput:
         assert results[5].name == "f"
 
     def test_empty_table(self) -> None:
-        """INPUT-02: Empty Table returns empty list."""
+        """Empty Table returns empty list."""
         table = pa.table(
             {
                 "id": pa.array([], type=pa.int64()),
@@ -667,7 +658,7 @@ class TestTableInput:
         assert results == []
 
     def test_table_with_aliases(self) -> None:
-        """INPUT-02 + ALIAS-01: Table conversion respects alias resolution."""
+        """Table conversion respects alias resolution."""
         table = pa.table({"userId": [1, 2], "displayName": ["a", "b"]})
         results = ArrowModelConverter(ValidationAliasModel).convert(table)
         assert len(results) == 2
@@ -676,10 +667,10 @@ class TestTableInput:
 
 
 class TestModelConvert:
-    """Tests for API-03: model_convert convenience function."""
+    """Tests for model_convert convenience function."""
 
     def test_model_convert_record_batch(self) -> None:
-        """API-03: model_convert works with RecordBatch."""
+        """model_convert works with RecordBatch."""
         batch = pa.record_batch(
             {"id": [1, 2], "name": ["a", "b"], "score": [1.0, 2.0], "active": [True, False]}
         )
@@ -689,7 +680,7 @@ class TestModelConvert:
         assert isinstance(results[0], MixedModel)
 
     def test_model_convert_table(self) -> None:
-        """API-03: model_convert works with Table."""
+        """model_convert works with Table."""
         table = pa.table(
             {
                 "id": [1, 2, 3],
@@ -704,7 +695,7 @@ class TestModelConvert:
         assert isinstance(results[0], MixedModel)
 
     def test_model_convert_validated_record_batch(self) -> None:
-        """DEBT-04: model_convert(validate=True) works with RecordBatch."""
+        """model_convert(validate=True) works with RecordBatch."""
         batch = pa.record_batch(
             {"id": [1, 2], "name": ["a", "b"], "score": [1.0, 2.0], "active": [True, False]}
         )
@@ -715,7 +706,7 @@ class TestModelConvert:
         assert isinstance(results[0], MixedModel)
 
     def test_model_convert_validated_table(self) -> None:
-        """DEBT-04: model_convert(validate=True) works with Table."""
+        """model_convert(validate=True) works with Table."""
         table = pa.table(
             {
                 "id": [1, 2, 3],
@@ -732,7 +723,7 @@ class TestModelConvert:
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 Plan 1: Temporal, dictionary, and null type models and tests
+# Temporal, dictionary, and null types
 # ---------------------------------------------------------------------------
 
 
@@ -762,10 +753,10 @@ class NullFieldModel(BaseModel):
 
 
 class TestTemporalTypes:
-    """Tests for TEMP-01 through TEMP-05: Temporal type conversions."""
+    """Tests for temporal type conversions."""
 
     def test_date32(self, date32_batch: pa.RecordBatch) -> None:
-        """TEMP-01: Date32 column produces datetime.date values."""
+        """Date32 column produces datetime.date values."""
         results = ArrowModelConverter(DateModel).convert(date32_batch)
         assert len(results) == 3
         assert results[0].event_date == datetime.date(2024, 1, 15)
@@ -774,7 +765,7 @@ class TestTemporalTypes:
         assert isinstance(results[0].event_date, datetime.date)
 
     def test_timestamp_naive_microsecond(self, timestamp_us_batch: pa.RecordBatch) -> None:
-        """TEMP-02: Timestamp(us, None) produces naive datetime.datetime."""
+        """Timestamp(us, None) produces naive datetime.datetime."""
         results = ArrowModelConverter(TimestampModel).convert(timestamp_us_batch)
         assert len(results) == 3
         assert results[0].created_at == datetime.datetime(2024, 1, 15, 10, 30, 0, 123456)
@@ -783,7 +774,7 @@ class TestTemporalTypes:
         assert results[2].created_at == datetime.datetime(2020, 6, 30, 23, 59, 59, 999999)
 
     def test_timestamp_naive_second(self) -> None:
-        """TEMP-02: Timestamp(s, None) produces naive datetime with zero microseconds."""
+        """Timestamp(s, None) produces naive datetime with zero microseconds."""
         batch = pa.record_batch(
             {
                 "created_at": pa.array(
@@ -797,7 +788,7 @@ class TestTemporalTypes:
         assert results[0].created_at.microsecond == 0
 
     def test_timestamp_aware(self) -> None:
-        """TEMP-03: Timestamp with UTC timezone produces aware datetime."""
+        """Timestamp with UTC timezone produces aware datetime."""
         batch = pa.record_batch(
             {
                 "created_at": pa.array(
@@ -814,7 +805,7 @@ class TestTemporalTypes:
         assert created_at.utcoffset() == datetime.timedelta(0)
 
     def test_timestamp_aware_iana(self, timestamp_tz_batch: pa.RecordBatch) -> None:
-        """TEMP-03: Timestamp with IANA timezone preserves both the zone and the instant."""
+        """Timestamp with IANA timezone preserves both the zone and the instant."""
         results = ArrowModelConverter(TimestampModel).convert(timestamp_tz_batch)
         assert results[0].created_at is not None
         assert results[0].created_at.tzinfo == ZoneInfo("America/New_York")
@@ -909,13 +900,13 @@ class TestTemporalTypes:
             assert (f_at.isoformat() if f_at else None) == (v_at.isoformat() if v_at else None)
 
     def test_nanosecond_truncation(self, timestamp_ns_batch: pa.RecordBatch) -> None:
-        """TEMP-05: Nanosecond timestamp truncates to microsecond precision."""
+        """Nanosecond timestamp truncates to microsecond precision."""
         results = ArrowModelConverter(TimestampModel).convert(timestamp_ns_batch)
         # 1705312200123456789 ns: the trailing 789 ns are dropped, not rounded up.
         assert [r.created_at for r in results] == [datetime.datetime(2024, 1, 15, 9, 50, 0, 123456)]
 
     def test_duration(self, duration_batch: pa.RecordBatch) -> None:
-        """TEMP-04: Duration(us) produces datetime.timedelta values."""
+        """Duration(us) produces datetime.timedelta values."""
         results = ArrowModelConverter(DurationModel).convert(duration_batch)
         assert len(results) == 3
         assert results[0].elapsed == datetime.timedelta(hours=1)
@@ -924,10 +915,10 @@ class TestTemporalTypes:
 
 
 class TestDictionaryType:
-    """Tests for CPLX-04: Dictionary-encoded column decoding."""
+    """Tests for dictionary-encoded column decoding."""
 
     def test_dictionary_string(self, dict_string_batch: pa.RecordBatch) -> None:
-        """CPLX-04: Dictionary(Int32, Utf8) resolves to str values."""
+        """Dictionary(Int32, Utf8) resolves to str values."""
         results = ArrowModelConverter(DictStringModel).convert(dict_string_batch)
         assert len(results) == 3
         assert results[0].category == "a"
@@ -936,7 +927,7 @@ class TestDictionaryType:
         assert isinstance(results[0].category, str)
 
     def test_dictionary_int(self, dict_int_batch: pa.RecordBatch) -> None:
-        """CPLX-04: Dictionary(Int8, Int64) resolves to int values."""
+        """Dictionary(Int8, Int64) resolves to int values."""
         results = ArrowModelConverter(DictIntModel).convert(dict_int_batch)
         assert len(results) == 3
         assert results[0].code == 100
@@ -944,7 +935,7 @@ class TestDictionaryType:
         assert results[2].code == 100
 
     def test_dictionary_with_nulls(self) -> None:
-        """CPLX-04: Dictionary column with null entries produces None."""
+        """Dictionary column with null entries produces None."""
 
         class DictNullableModel(BaseModel):
             category: str | None = None
@@ -962,7 +953,7 @@ class TestDictionaryType:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_dictionary_inside_a_list(self, validate: bool) -> None:
-        """CPLX-04: a list of dictionary-encoded strings decodes like a list of strings."""
+        """A list of dictionary-encoded strings decodes like a list of strings."""
 
         class TagsModel(BaseModel):
             tags: list[str | None] | None = None
@@ -974,7 +965,7 @@ class TestDictionaryType:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_dictionary_inside_a_struct(self, validate: bool) -> None:
-        """CPLX-04: a dictionary-encoded struct member decodes like a plain one."""
+        """A dictionary-encoded struct member decodes like a plain one."""
 
         class Inner(BaseModel):
             label: str | None = None
@@ -996,7 +987,7 @@ class TestDictionaryType:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_dictionary_inside_a_map(self, validate: bool) -> None:
-        """CPLX-04: dictionary-encoded map values decode like plain ones."""
+        """Dictionary-encoded map values decode like plain ones."""
 
         class Row(BaseModel):
             tags: list[tuple[str, str | None]] | None = None
@@ -1013,7 +1004,7 @@ class TestDictionaryType:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_dictionary_inside_a_fixed_size_list(self, validate: bool) -> None:
-        """CPLX-04: a fixed-size list of dictionary-encoded values decodes like a plain one."""
+        """A fixed-size list of dictionary-encoded values decodes like a plain one."""
 
         class Row(BaseModel):
             pair: list[str | None] | None = None
@@ -1027,7 +1018,7 @@ class TestDictionaryType:
 
     @pytest.mark.parametrize("validate", [False, True])
     def test_polars_list_of_categorical(self, validate: bool) -> None:
-        """CPLX-04: Polars exports List(Categorical) with UInt32 keys and view strings."""
+        """Polars exports List(Categorical) with UInt32 keys and view strings."""
         pl = pytest.importorskip("polars")
 
         class Row(BaseModel):
@@ -1063,10 +1054,10 @@ class TestDictionaryType:
 
 
 class TestNullType:
-    """Tests for CPLX-05: Null type column handling."""
+    """Tests for null type column handling."""
 
     def test_null_type(self) -> None:
-        """CPLX-05: Null type column produces None for every row."""
+        """Null type column produces None for every row."""
         batch = pa.record_batch(
             {
                 "id": pa.array([1, 2, 3], type=pa.int64()),
@@ -1083,7 +1074,7 @@ class TestNullType:
         assert results[2].nothing is None
 
     def test_null_type_all_rows_none(self) -> None:
-        """CPLX-05: Every row in a null-typed column returns None."""
+        """Every row in a null-typed column returns None."""
         batch = pa.record_batch(
             {
                 "id": pa.array([10, 20], type=pa.int64()),
@@ -1097,7 +1088,7 @@ class TestNullType:
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 Plan 2: List, LargeList, and Struct type models and tests
+# List, LargeList, and Struct types
 # ---------------------------------------------------------------------------
 
 
@@ -1150,10 +1141,10 @@ class ShapeModel(BaseModel):
 
 
 class TestListTypes:
-    """Tests for CPLX-01, CPLX-02: List and LargeList type conversions."""
+    """Tests for List and LargeList type conversions."""
 
     def test_list_int(self, list_int_batch: pa.RecordBatch) -> None:
-        """CPLX-01: List(Int64) produces Python lists of ints."""
+        """List(Int64) produces Python lists of ints."""
         results = ArrowModelConverter(ListIntModel).convert(list_int_batch)
         assert len(results) == 3
         assert results[0].values == [1, 2, 3]
@@ -1162,14 +1153,14 @@ class TestListTypes:
         assert isinstance(results[0].values, list)
 
     def test_list_string(self, list_str_batch: pa.RecordBatch) -> None:
-        """CPLX-01: List(Utf8) produces Python lists of strings."""
+        """List(Utf8) produces Python lists of strings."""
         results = ArrowModelConverter(ListStrModel).convert(list_str_batch)
         assert len(results) == 2
         assert results[0].tags == ["a", "b"]
         assert results[1].tags == ["c"]
 
     def test_list_with_nulls(self) -> None:
-        """CPLX-01: Null list entries produce None."""
+        """Null list entries produce None."""
         batch = pa.record_batch(
             {
                 "values": pa.array([[1, 2], None, [3]], type=pa.list_(pa.int64())),
@@ -1182,7 +1173,7 @@ class TestListTypes:
         assert results[2].values == [3]
 
     def test_list_empty_sublist(self) -> None:
-        """CPLX-01: Empty sublists produce empty Python lists."""
+        """Empty sublists produce empty Python lists."""
         batch = pa.record_batch(
             {
                 "values": pa.array([[], [1]], type=pa.list_(pa.int64())),
@@ -1194,7 +1185,7 @@ class TestListTypes:
         assert results[1].values == [1]
 
     def test_large_list(self) -> None:
-        """CPLX-02: LargeList(Int64) produces same results as List."""
+        """LargeList(Int64) produces same results as List."""
         batch = pa.record_batch(
             {
                 "values": pa.array([[1, 2], [3]], type=pa.large_list(pa.int64())),
@@ -1207,7 +1198,7 @@ class TestListTypes:
         assert isinstance(results[0].values, list)
 
     def test_nested_list(self) -> None:
-        """CPLX-01: List(List(Int32)) produces nested Python lists."""
+        """List(List(Int32)) produces nested Python lists."""
         batch = pa.record_batch(
             {
                 "matrix": pa.array(
@@ -1223,10 +1214,10 @@ class TestListTypes:
 
 
 class TestStructTypes:
-    """Tests for CPLX-03: Struct type conversions to nested Pydantic models."""
+    """Tests for Struct type conversions to nested Pydantic models."""
 
     def test_struct_basic(self, struct_batch: pa.RecordBatch) -> None:
-        """CPLX-03: Struct column produces nested Pydantic model instances."""
+        """Struct column produces nested Pydantic model instances."""
         results = ArrowModelConverter(PersonModel).convert(struct_batch)
         assert len(results) == 2
         assert results[0].name == "Alice"
@@ -1240,7 +1231,7 @@ class TestStructTypes:
         assert results[1].address.zip_code == 90001
 
     def test_struct_null(self) -> None:
-        """CPLX-03: Null struct row produces None for the nested model."""
+        """Null struct row produces None for the nested model."""
         # Create a struct array with an explicit null at row index 1
         cities = pa.array(["NYC", None, "LA"])
         zips = pa.array([10001, 0, 90001], type=pa.int32())
@@ -1264,7 +1255,7 @@ class TestStructTypes:
         assert results[2].address.city == "LA"
 
     def test_struct_with_nullable_child(self) -> None:
-        """CPLX-03: Struct with nullable child fields propagates None correctly."""
+        """Struct with nullable child fields propagates None correctly."""
         cities = pa.array(["NYC", None])
         zips = pa.array([10001, 90001], type=pa.int32())
         struct_arr = pa.StructArray.from_arrays(
@@ -1287,7 +1278,7 @@ class TestStructTypes:
         assert results[1].address.zip_code == 90001
 
     def test_struct_nested(self) -> None:
-        """CPLX-03: Struct containing another Struct produces doubly-nested models."""
+        """Struct containing another Struct produces doubly-nested models."""
         # Build inner struct: InnerModel with field x
         inner_struct = pa.StructArray.from_arrays(
             [pa.array([10, 20], type=pa.int32())],
@@ -1313,7 +1304,7 @@ class TestStructTypes:
         assert results[1].outer.inner.x == 20
 
     def test_struct_fields_set(self, struct_batch: pa.RecordBatch) -> None:
-        """CPLX-03: Nested model has correct model_fields_set (model_construct was used)."""
+        """Nested model has correct model_fields_set (model_construct was used)."""
         results = ArrowModelConverter(PersonModel).convert(struct_batch)
         # The nested model should have been constructed via model_construct
         assert results[0].address is not None
@@ -1337,7 +1328,7 @@ class TestStructTypes:
 
 
 class TestListOfModel:
-    """CPLX-03: nested Pydantic models inside List/FixedSizeList/Map containers."""
+    """Nested Pydantic models inside List/FixedSizeList/Map containers."""
 
     _POINT_STRUCT = pa.struct([("x", pa.int64())])
 
@@ -1421,7 +1412,7 @@ class TestListOfModel:
 
 
 # ---------------------------------------------------------------------------
-# Phase 5 Plan 1: Validated path tests (VALID-01, VALID-02, VALID-03)
+# Validated path
 # ---------------------------------------------------------------------------
 
 
@@ -1472,10 +1463,10 @@ class StrictAgeModel(BaseModel):
 
 
 class TestValidatedPath:
-    """Tests for VALID-01, VALID-02, VALID-03: Validated conversion path."""
+    """Tests for the validated conversion path."""
 
     def test_validated_primitives(self) -> None:
-        """VALID-01: validate=True with primitive types produces correct model instances."""
+        """validate=True with primitive types produces correct model instances."""
         batch = pa.record_batch(
             {
                 "id": pa.array([1, 2], type=pa.int64()),
@@ -1497,7 +1488,7 @@ class TestValidatedPath:
         assert isinstance(results[0], ValidatedMixedModel)
 
     def test_validated_null_handling(self) -> None:
-        """VALID-02: validate=True with null values produces None fields."""
+        """validate=True with null values produces None fields."""
         batch = pa.record_batch(
             {
                 "id": pa.array([1, 2], type=pa.int64()),
@@ -1514,7 +1505,7 @@ class TestValidatedPath:
         assert results[1].score is None
 
     def test_validated_date32(self) -> None:
-        """VALID-02: validate=True with Date32 produces correct datetime.date."""
+        """validate=True with Date32 produces correct datetime.date."""
         batch = pa.record_batch(
             {
                 "event_date": pa.array([datetime.date(2024, 1, 15), None], type=pa.date32()),
@@ -1528,7 +1519,7 @@ class TestValidatedPath:
         assert results[1].event_date is None
 
     def test_validated_timestamp_naive(self) -> None:
-        """VALID-02: validate=True with naive Timestamp produces correct datetime."""
+        """validate=True with naive Timestamp produces correct datetime."""
         batch = pa.record_batch(
             {
                 "created_at": pa.array(
@@ -1544,7 +1535,7 @@ class TestValidatedPath:
         ]
 
     def test_validated_timestamp_aware(self) -> None:
-        """VALID-02: validate=True with tz-aware Timestamp produces aware datetime."""
+        """validate=True with tz-aware Timestamp produces aware datetime."""
         batch = pa.record_batch(
             {
                 "created_at": pa.array(
@@ -1562,7 +1553,7 @@ class TestValidatedPath:
         assert created_at.utcoffset() == datetime.timedelta(0)
 
     def test_validated_duration(self) -> None:
-        """VALID-02: validate=True with Duration produces correct timedelta."""
+        """validate=True with Duration produces correct timedelta."""
         batch = pa.record_batch(
             {
                 "elapsed": pa.array([3600000000, None, 1000000], type=pa.duration("us")),
@@ -1577,7 +1568,7 @@ class TestValidatedPath:
 
     def test_validated_duration_negative(self) -> None:
         """
-        VALID-02: negative durations keep their sign, including sub-second ones.
+        Negative durations keep their sign, including sub-second ones.
 
         A sub-second negative duration (e.g. -500ms) has whole seconds == 0, so
         the ISO-8601 serialization must derive the sign from the full delta, not
@@ -1594,7 +1585,7 @@ class TestValidatedPath:
         assert results[2].elapsed == datetime.timedelta(hours=-1)
 
     def test_validated_list(self) -> None:
-        """VALID-02: validate=True with List(Int64) produces correct Python lists."""
+        """validate=True with List(Int64) produces correct Python lists."""
         batch = pa.record_batch(
             {
                 "values": pa.array([[1, 2, 3], None, [4]], type=pa.list_(pa.int64())),
@@ -1608,7 +1599,7 @@ class TestValidatedPath:
         assert results[2].values == [4]
 
     def test_validated_struct(self) -> None:
-        """VALID-02: validate=True with Struct produces correct nested model."""
+        """validate=True with Struct produces correct nested model."""
         struct_arr = pa.StructArray.from_arrays(
             [pa.array(["NYC", "LA"]), pa.array([10001, 90001], type=pa.int32())],
             names=["city", "zip_code"],
@@ -1624,7 +1615,7 @@ class TestValidatedPath:
         assert isinstance(results[0].address, AddressModel)
 
     def test_validated_table(self) -> None:
-        """VALID-02: validate=True with Table input processes all batches."""
+        """validate=True with Table input processes all batches."""
         batch1 = pa.record_batch(
             {
                 "id": pa.array([1, 2], type=pa.int64()),
@@ -1649,7 +1640,7 @@ class TestValidatedPath:
         assert results[2].id == 3
 
     def test_validated_dict_column(self) -> None:
-        """VALID-02: validate=True with dictionary-encoded column works correctly."""
+        """validate=True with dictionary-encoded column works correctly."""
         batch = pa.record_batch({"category": pa.array(["a", "b", "a"]).dictionary_encode()})
         converter = ArrowModelConverter(ValidatedDictModel, validate=True)
         results = converter.convert(batch)
@@ -1659,7 +1650,7 @@ class TestValidatedPath:
         assert results[2].category == "a"
 
     def test_validated_nan_produces_none(self) -> None:
-        """VALID-03: Float NaN in validated mode produces None (not crash)."""
+        """Float NaN in validated mode produces None (not crash)."""
         batch = pa.record_batch(
             {"value": pa.array([float("nan"), 1.5, float("inf")], type=pa.float64())}
         )
@@ -1672,10 +1663,10 @@ class TestValidatedPath:
 
 
 class TestValidationErrors:
-    """Tests for VALID-03: Invalid data raises Pydantic ValidationError."""
+    """Invalid data raises Pydantic ValidationError."""
 
     def test_validation_error_wrong_type(self) -> None:
-        """VALID-03: String values in int column with validate=True raises ValidationError."""
+        """String values in int column with validate=True raises ValidationError."""
         batch = pa.record_batch({"age": pa.array(["not_a_number", "also_not"])})
         converter = ArrowModelConverter(StrictAgeModel, validate=True)
         with pytest.raises(ValidationError) as exc_info:
@@ -1687,7 +1678,7 @@ class TestValidationErrors:
         ]
 
     def test_validation_error_message(self) -> None:
-        """VALID-03: ValidationError contains useful info about the failure."""
+        """ValidationError contains useful info about the failure."""
         batch = pa.record_batch({"age": pa.array(["bad_value"])})
         converter = ArrowModelConverter(StrictAgeModel, validate=True)
         with pytest.raises(ValidationError) as exc_info:
@@ -1701,10 +1692,10 @@ class TestValidationErrors:
 
 
 class TestIteratorAPI:
-    """Tests for API-04: Iterator/generator API for lazy model yielding."""
+    """Tests for the iterator/generator API for lazy model yielding."""
 
     def test_iter_record_batch(self) -> None:
-        """API-04: iter() yields models from RecordBatch."""
+        """iter() yields models from RecordBatch."""
         batch = pa.record_batch(
             {
                 "id": [1, 2, 3],
@@ -1721,7 +1712,7 @@ class TestIteratorAPI:
         assert isinstance(results[0], MixedModel)
 
     def test_iter_table(self) -> None:
-        """API-04: iter() yields models from Table (multi-batch)."""
+        """iter() yields models from Table (multi-batch)."""
         batch1 = pa.record_batch(
             {"id": [1, 2], "name": ["a", "b"], "score": [1.0, 2.0], "active": [True, False]}
         )
@@ -1734,7 +1725,7 @@ class TestIteratorAPI:
         assert results[2].id == 3
 
     def test_iter_is_generator(self) -> None:
-        """API-04: iter() returns a generator (lazy, not pre-materialized)."""
+        """iter() returns a generator (lazy, not pre-materialized)."""
         import types
 
         batch = pa.record_batch({"id": [1], "name": ["a"], "score": [1.0], "active": [True]})
@@ -1743,7 +1734,7 @@ class TestIteratorAPI:
         assert isinstance(result, types.GeneratorType)
 
     def test_iter_validated(self) -> None:
-        """API-04: iter() respects validate=True flag."""
+        """iter() respects validate=True flag."""
         batch = pa.record_batch(
             {"id": [1, 2], "name": ["a", "b"], "score": [1.0, 2.0], "active": [True, False]}
         )
@@ -1753,7 +1744,7 @@ class TestIteratorAPI:
         assert results[0].id == 1
 
     def test_model_iter_convenience(self) -> None:
-        """API-04: model_iter() convenience function works."""
+        """model_iter() convenience function works."""
         from arrowmodel import model_iter
 
         batch = pa.record_batch(
@@ -1765,7 +1756,7 @@ class TestIteratorAPI:
         assert isinstance(results[0], MixedModel)
 
     def test_model_iter_validated(self) -> None:
-        """DEBT-03: model_iter(validate=True) convenience wrapper works."""
+        """model_iter(validate=True) convenience wrapper works."""
         from arrowmodel import model_iter
 
         batch = pa.record_batch(
@@ -1778,7 +1769,7 @@ class TestIteratorAPI:
         assert isinstance(results[0], MixedModel)
 
     def test_iter_empty_table(self) -> None:
-        """API-04: iter() on empty Table yields nothing."""
+        """iter() on empty Table yields nothing."""
         table = pa.table(
             {
                 "id": pa.array([], type=pa.int64()),

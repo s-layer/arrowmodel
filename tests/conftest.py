@@ -168,7 +168,7 @@ def all_null_batch() -> pa.RecordBatch:
 
 
 # ---------------------------------------------------------------------------
-# Phase 4: Temporal, dictionary, and null type fixtures
+# Temporal, dictionary, and null type fixtures
 # ---------------------------------------------------------------------------
 
 
@@ -204,7 +204,7 @@ def timestamp_us_batch() -> pa.RecordBatch:
 
 @pytest.fixture
 def timestamp_ns_batch() -> pa.RecordBatch:
-    """Nanosecond timestamp for TEMP-05 truncation test."""
+    """Nanosecond timestamp for the truncation test."""
     return pa.record_batch(
         {
             "created_at": pa.array([1705312200123456789], type=pa.timestamp("ns")),
@@ -258,7 +258,7 @@ def dict_int_batch() -> pa.RecordBatch:
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 Plan 2: List, LargeList, and Struct type fixtures
+# List, LargeList, and Struct type fixtures
 # ---------------------------------------------------------------------------
 
 
@@ -300,7 +300,7 @@ def struct_batch() -> pa.RecordBatch:
 
 
 # ---------------------------------------------------------------------------
-# Phase 6: Extended type fixtures
+# Extended type fixtures
 # ---------------------------------------------------------------------------
 
 
@@ -492,7 +492,7 @@ def binaryview_batch() -> pa.RecordBatch:
 
 
 # ---------------------------------------------------------------------------
-# Phase 6 Plan 02: Interval, container, REE, and union type fixtures
+# Interval, container, REE, and union type fixtures
 # ---------------------------------------------------------------------------
 
 
