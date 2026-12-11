@@ -554,14 +554,12 @@ impl<'a> ColumnExtractor<'a> {
             ColumnExtractor::Utf8(arr) => PyString::new(py, arr.value(row)).into_any(),
             ColumnExtractor::LargeUtf8(arr) => PyString::new(py, arr.value(row)).into_any(),
             ColumnExtractor::Utf8View(arr) => PyString::new(py, arr.value(row)).into_any(),
-            ColumnExtractor::Date32(arr) => match arr.value_as_date(row) {
-                Some(date) => date.into_pyobject(py)?.into_any(),
-                None => return Ok(py.None()),
-            },
-            ColumnExtractor::Date64(arr) => match date64_naive(arr.value(row)) {
-                Some(dt) => dt.into_pyobject(py)?.into_any(),
-                None => return Ok(py.None()),
-            },
+            ColumnExtractor::Date32(arr) => arr
+                .value_as_date(row)
+                .ok_or_else(|| out_of_range(arr.data_type(), row))?
+                .into_pyobject(py)?
+                .into_any(),
+            ColumnExtractor::Date64(arr) => date64_naive(arr, row)?.into_pyobject(py)?.into_any(),
             ColumnExtractor::TimestampNaive(arr, unit) => {
                 return extract_naive_datetime(py, *arr, row, *unit)
             }
@@ -570,7 +568,7 @@ impl<'a> ColumnExtractor<'a> {
             }
             ColumnExtractor::Duration(arr, unit) => return extract_duration(py, *arr, row, *unit),
             ColumnExtractor::Time(arr, unit) => {
-                let (h, m, s, us) = time_parts(*arr, *unit, row);
+                let (h, m, s, us) = time_parts(*arr, *unit, row)?;
                 PyTime::new(py, h, m, s, us, None)?.into_any()
             }
             ColumnExtractor::Struct(_, children, constructor) => {
@@ -658,31 +656,29 @@ impl<'a> ColumnExtractor<'a> {
             ColumnExtractor::LargeUtf8(arr) => Value::from(arr.value(row)),
             ColumnExtractor::Utf8View(arr) => Value::from(arr.value(row)),
             // Temporal types go as ISO 8601 strings, which Pydantic parses.
-            ColumnExtractor::Date32(arr) => match arr.value_as_date(row) {
-                Some(d) => Value::String(d.format("%Y-%m-%d").to_string()),
-                None => Value::Null,
-            },
-            ColumnExtractor::Date64(arr) => match date64_naive(arr.value(row)) {
-                Some(dt) => Value::String(dt.format(NAIVE_DATETIME_FORMAT).to_string()),
-                None => Value::Null,
-            },
+            ColumnExtractor::Date32(arr) => {
+                let date = arr
+                    .value_as_date(row)
+                    .ok_or_else(|| out_of_range(arr.data_type(), row))?;
+                Value::String(date.format("%Y-%m-%d").to_string())
+            }
+            ColumnExtractor::Date64(arr) => Value::String(
+                date64_naive(arr, row)?
+                    .format(NAIVE_DATETIME_FORMAT)
+                    .to_string(),
+            ),
             ColumnExtractor::TimestampNaive(arr, unit) => {
-                match extract_naive_dt_value(*arr, row, *unit) {
-                    Some(dt) => Value::String(dt.format(NAIVE_DATETIME_FORMAT).to_string()),
-                    None => Value::Null,
-                }
+                let dt = extract_naive_dt_value(*arr, row, *unit)?;
+                Value::String(dt.format(NAIVE_DATETIME_FORMAT).to_string())
             }
             ColumnExtractor::TimestampAware(arr, unit, tz_obj, utc) => {
                 return aware_datetime_json(py, *arr, row, *unit, tz_obj, *utc)
             }
-            ColumnExtractor::Duration(arr, unit) => {
-                match extract_duration_value(*arr, row, *unit) {
-                    Some(td) => Value::String(timedelta_to_iso8601(&td)),
-                    None => Value::Null,
-                }
-            }
+            ColumnExtractor::Duration(arr, unit) => Value::String(timedelta_to_iso8601(
+                &extract_duration_value(*arr, row, *unit)?,
+            )),
             ColumnExtractor::Time(arr, unit) => {
-                let (h, m, s, us) = time_parts(*arr, *unit, row);
+                let (h, m, s, us) = time_parts(*arr, *unit, row)?;
                 if us > 0 {
                     Value::String(format!("{h:02}:{m:02}:{s:02}.{us:06}"))
                 } else {
@@ -813,33 +809,62 @@ fn base64_json(bytes: &[u8]) -> Value {
     Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+/// The error for a non-null temporal value that has no Python (or chrono)
+/// representation. Raised rather than turned into `None`, which would read as a
+/// null that isn't there.
+fn out_of_range(data_type: &DataType, row: usize) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "{data_type} value at row {row} is out of range"
+    ))
+}
+
 /// A Date64 value (milliseconds since the epoch) as a naive datetime.
-fn date64_naive(ms: i64) -> Option<chrono::NaiveDateTime> {
+fn date64_naive(arr: &arrow_array::Date64Array, row: usize) -> PyResult<chrono::NaiveDateTime> {
+    let ms = arr.value(row);
     let secs = ms.div_euclid(1000);
     let nsec = (ms.rem_euclid(1000) as u32) * 1_000_000;
-    chrono::DateTime::from_timestamp(secs, nsec).map(|utc| utc.naive_utc())
+    chrono::DateTime::from_timestamp(secs, nsec)
+        .map(|utc| utc.naive_utc())
+        .ok_or_else(|| out_of_range(arr.data_type(), row))
 }
 
 /// A Time32 or Time64 value as `(hour, minute, second, microsecond)`.
-/// Nanoseconds are truncated to microseconds.
-fn time_parts(arr: &dyn Array, unit: TimeUnit, row: usize) -> (u8, u8, u8, u32) {
-    let total_us: i64 = match unit {
-        TimeUnit::Second => {
-            as_primitive_array::<Time32SecondType>(arr).value(row) as i64 * 1_000_000
-        }
-        TimeUnit::Millisecond => {
-            as_primitive_array::<Time32MillisecondType>(arr).value(row) as i64 * 1000
-        }
-        TimeUnit::Microsecond => as_primitive_array::<Time64MicrosecondType>(arr).value(row),
-        TimeUnit::Nanosecond => as_primitive_array::<Time64NanosecondType>(arr).value(row) / 1000,
+/// Nanoseconds are truncated to microseconds. A value outside one day
+/// (negative, or 24:00:00 or later) is an error.
+fn time_parts(arr: &dyn Array, unit: TimeUnit, row: usize) -> PyResult<(u8, u8, u8, u32)> {
+    let (value, per_second): (i64, i64) = match unit {
+        TimeUnit::Second => (
+            as_primitive_array::<Time32SecondType>(arr)
+                .value(row)
+                .into(),
+            1,
+        ),
+        TimeUnit::Millisecond => (
+            as_primitive_array::<Time32MillisecondType>(arr)
+                .value(row)
+                .into(),
+            1000,
+        ),
+        TimeUnit::Microsecond => (
+            as_primitive_array::<Time64MicrosecondType>(arr).value(row),
+            1_000_000,
+        ),
+        TimeUnit::Nanosecond => (
+            as_primitive_array::<Time64NanosecondType>(arr).value(row),
+            1_000_000_000,
+        ),
     };
-    let total_secs = total_us / 1_000_000;
-    (
-        (total_secs / 3600) as u8,
-        ((total_secs % 3600) / 60) as u8,
-        (total_secs % 60) as u8,
-        (total_us % 1_000_000) as u32,
-    )
+    if !(0..86_400 * per_second).contains(&value) {
+        return Err(out_of_range(arr.data_type(), row));
+    }
+    let secs = value / per_second;
+    let us = (value % per_second) * 1_000_000 / per_second;
+    Ok((
+        (secs / 3600) as u8,
+        ((secs % 3600) / 60) as u8,
+        (secs % 60) as u8,
+        us as u32,
+    ))
 }
 
 /// A naive datetime from a timestamp column. Nanoseconds are truncated to
@@ -850,10 +875,10 @@ fn extract_naive_datetime(
     row: usize,
     unit: TimeUnit,
 ) -> PyResult<PyObject> {
-    match extract_naive_dt_value(arr, row, unit) {
-        Some(dt) => Ok(dt.into_pyobject(py)?.into_any().unbind()),
-        None => Ok(py.None()),
-    }
+    Ok(extract_naive_dt_value(arr, row, unit)?
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
 /// A timezone-aware datetime from a timestamp column.
@@ -870,14 +895,11 @@ fn extract_aware_datetime(
     unit: TimeUnit,
     tz_obj: &PyObject,
 ) -> PyResult<PyObject> {
-    match extract_naive_dt_value(arr, row, unit) {
-        Some(dt) => {
-            let py_utc = dt.and_utc().into_pyobject(py)?;
-            let localized = py_utc.call_method1("astimezone", (tz_obj.bind(py),))?;
-            Ok(localized.into_any().unbind())
-        }
-        None => Ok(py.None()),
-    }
+    let py_utc = extract_naive_dt_value(arr, row, unit)?
+        .and_utc()
+        .into_pyobject(py)?;
+    let localized = py_utc.call_method1("astimezone", (tz_obj.bind(py),))?;
+    Ok(localized.into_any().unbind())
 }
 
 /// A timezone-aware timestamp as an ISO 8601 JSON string.
@@ -901,10 +923,8 @@ fn aware_datetime_json(
     tz_obj: &PyObject,
     utc: bool,
 ) -> PyResult<Value> {
-    let as_utc = || match extract_naive_dt_value(arr, row, unit) {
-        Some(dt) => Value::String(format!("{}+00:00", dt.format(NAIVE_DATETIME_FORMAT))),
-        None => Value::Null,
-    };
+    let dt = extract_naive_dt_value(arr, row, unit)?;
+    let as_utc = || Value::String(format!("{}+00:00", dt.format(NAIVE_DATETIME_FORMAT)));
     if utc {
         return Ok(as_utc());
     }
@@ -916,9 +936,6 @@ fn aware_datetime_json(
         Err(e) => return Err(e),
     };
     let local = local.bind(py);
-    if local.is_none() {
-        return Ok(Value::Null);
-    }
     let offset: f64 = local
         .call_method0(pyo3::intern!(py, "utcoffset"))?
         .call_method0(pyo3::intern!(py, "total_seconds"))?
@@ -939,10 +956,10 @@ fn extract_duration(
     row: usize,
     unit: TimeUnit,
 ) -> PyResult<PyObject> {
-    match extract_duration_value(arr, row, unit) {
-        Some(delta) => Ok(delta.into_pyobject(py)?.into_any().unbind()),
-        None => Ok(py.None()),
-    }
+    Ok(extract_duration_value(arr, row, unit)?
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
 /// Convert a chrono::TimeDelta to ISO 8601 duration string (PxDTxHxMxS).
@@ -992,12 +1009,13 @@ fn timedelta_to_iso8601(td: &chrono::TimeDelta) -> String {
     result
 }
 
-/// Extract the naive datetime for a given timestamp row, returning a chrono::NaiveDateTime.
+/// The naive (UTC wall-clock) datetime of a timestamp row; an error when chrono
+/// cannot represent it.
 fn extract_naive_dt_value(
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
-) -> Option<chrono::NaiveDateTime> {
+) -> PyResult<chrono::NaiveDateTime> {
     match unit {
         TimeUnit::Second => as_primitive_array::<TimestampSecondType>(arr).value_as_datetime(row),
         TimeUnit::Millisecond => {
@@ -1010,14 +1028,15 @@ fn extract_naive_dt_value(
             as_primitive_array::<TimestampNanosecondType>(arr).value_as_datetime(row)
         }
     }
+    .ok_or_else(|| out_of_range(arr.data_type(), row))
 }
 
-/// Extract a duration value as chrono::TimeDelta for a given row.
+/// The duration of a duration row; an error when chrono cannot represent it.
 fn extract_duration_value(
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
-) -> Option<chrono::TimeDelta> {
+) -> PyResult<chrono::TimeDelta> {
     match unit {
         TimeUnit::Second => as_primitive_array::<DurationSecondType>(arr).value_as_duration(row),
         TimeUnit::Millisecond => {
@@ -1030,4 +1049,5 @@ fn extract_duration_value(
             as_primitive_array::<DurationNanosecondType>(arr).value_as_duration(row)
         }
     }
+    .ok_or_else(|| out_of_range(arr.data_type(), row))
 }
