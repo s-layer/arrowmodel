@@ -340,6 +340,11 @@ class ValidateByNameModel(BaseModel):
     user_id: int = Field(alias="userId")
 
 
+class NameOnlyModel(BaseModel):
+    model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+    user_id: int = Field(alias="userId")
+
+
 class SwappedAliasModel(BaseModel):
     a: int = Field(alias="b")
     b: int = Field(alias="c")
@@ -536,6 +541,43 @@ class TestAliasResolution:
         batch = pa.record_batch({"b": [1], "c": [2]})
         results = ArrowModelConverter(SwappedAliasModel, validate=validate).convert(batch)
         assert results[0].model_dump() == {"a": 1, "b": 2}
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validate_by_alias_false_both_columns(self, validate: bool) -> None:
+        """
+        With validate_by_alias=False, each path reads the column its Pydantic call reads.
+
+        ``model_validate`` ignores the alias under this config, so the validated
+        path reads ``user_id``; ``model_construct`` always reads the alias first,
+        so the fast path reads ``userId``.
+        """
+        batch = pa.record_batch({"userId": [1], "user_id": [2]})
+        row = batch.to_pylist()[0]
+        results = ArrowModelConverter(NameOnlyModel, validate=validate).convert(batch)
+        expected = (
+            NameOnlyModel.model_validate(row) if validate else NameOnlyModel.model_construct(**row)
+        )
+        assert results[0].user_id == expected.user_id == (2 if validate else 1)
+
+    def test_validate_by_alias_false_alias_only_validated_raises(self) -> None:
+        """With validate_by_alias=False, the validated path does not accept the alias column."""
+        batch = pa.record_batch({"userId": [1]})
+        with pytest.raises(ValueError, match="user_id"):
+            ArrowModelConverter(NameOnlyModel, validate=True).convert(batch)
+
+    def test_validate_by_alias_false_alias_only_fast_path(self) -> None:
+        """The fast path reads the alias column, as ``model_construct`` does."""
+        batch = pa.record_batch({"userId": [1]})
+        results = ArrowModelConverter(NameOnlyModel).convert(batch)
+        assert results[0].user_id == NameOnlyModel.model_construct(**batch.to_pylist()[0]).user_id
+        assert results[0].user_id == 1
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validate_by_alias_false_name_only(self, validate: bool) -> None:
+        """With validate_by_alias=False, both paths read the field-name column."""
+        batch = pa.record_batch({"user_id": [3]})
+        results = ArrowModelConverter(NameOnlyModel, validate=validate).convert(batch)
+        assert results[0].user_id == 3
 
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""
@@ -799,10 +841,9 @@ class TestTemporalTypes:
         )
         results = ArrowModelConverter(TimestampModel).convert(batch)
         created_at = cast("TimestampModel", results[0]).created_at
-        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
         assert created_at is not None
+        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
         assert created_at.tzinfo == ZoneInfo("UTC")
-        assert created_at.utcoffset() == datetime.timedelta(0)
 
     def test_timestamp_aware_iana(self, timestamp_tz_batch: pa.RecordBatch) -> None:
         """Timestamp with IANA timezone preserves both the zone and the instant."""

@@ -282,6 +282,11 @@ class ArrowModelConverter:
         self._model_class = model_class
         self._validate = validate
         self._field_map: dict[str, str] = _build_field_map(model_class)
+        if validate and model_class.model_config.get("validate_by_alias") is False:
+            # model_validate ignores every alias under this config, so feed the
+            # validated path the field-name columns only. The fast path keeps the
+            # alias-first map: model_construct reads aliases whatever the config.
+            self._field_map = {name: name for name in model_class.model_fields}
 
     def _resolve_columns(
         self, schema: _ArrowSchemaExportable | Sequence[tuple[str, bool]]

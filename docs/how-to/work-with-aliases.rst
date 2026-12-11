@@ -125,6 +125,12 @@ model config:
 arrowmodel registers both the alias and the field name as valid column lookups.
 If both columns are present, the alias takes priority.
 
+With ``validate_by_alias=False`` (and ``validate_by_name=True``), Pydantic's
+validation ignores aliases, so ``validate=True`` reads only the field-name
+column, and a batch that has only the alias column raises ``ValueError`` for the
+missing column. The fast path still reads the alias column first, as
+``model_construct`` does.
+
 Unsupported alias types
 -----------------------
 

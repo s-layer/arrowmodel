@@ -211,7 +211,8 @@ class TestValidatedConverterPerSubclass:
 
     @staticmethod
     def _classes() -> tuple[type[ArrowModel], type[ArrowModel]]:
-        # Defined per test, so no other test has already cached a converter on them.
+        # Fresh classes, so each test checks a subclass converts to its own type
+        # whatever the parent converted first.
         class Parent(ArrowModel):
             id: int
 

@@ -24,7 +24,7 @@ from typing import Any, Literal, cast
 import pyarrow as pa
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from arrowmodel import model_convert
 
@@ -130,18 +130,35 @@ def _list_kind(inner: Kind, large: bool) -> Kind:
     )
 
 
-def _struct_kind(members: list[Kind]) -> Kind:
+def _struct_kind(members: list[tuple[Kind, str]]) -> Kind:
+    """
+    A Struct column and its nested model; each member is ``plain``, ``by_alias`` or ``by_name``.
+
+    An aliased member has ``alias="a<name>"``. Its Struct child is named after the alias
+    (``by_alias``) or the field name (``by_name``), so both lookups reach the nested model:
+    ``model_construct`` reads the field name too, ``model_validate`` ignores it.
+    """
     global _struct_counter  # noqa: PLW0603 - unique class names only
     _struct_counter += 1
     names = [f"m{index}" for index in range(len(members))]
     nested = create_model(  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
         f"Nested{_struct_counter}",
         __config__=CONFIG,
-        **{name: (kind.annotation | None, None) for name, kind in zip(names, members, strict=True)},  # pyright: ignore[reportArgumentType]
+        **{  # pyright: ignore[reportArgumentType]
+            name: (
+                kind.annotation | None,
+                None if how == "plain" else Field(None, alias=f"a{name}"),
+            )
+            for name, (kind, how) in zip(names, members, strict=True)
+        },
     )
-    arrow = pa.struct([(name, kind.arrow) for name, kind in zip(names, members, strict=True)])
+    keys = [
+        f"a{name}" if how == "by_alias" else name
+        for name, (_, how) in zip(names, members, strict=True)
+    ]
+    arrow = pa.struct([(key, kind.arrow) for key, (kind, _) in zip(keys, members, strict=True)])
     values = st.fixed_dictionaries(
-        {name: st.none() | kind.values for name, kind in zip(names, members, strict=True)}
+        {key: st.none() | kind.values for key, (kind, _) in zip(keys, members, strict=True)}
     )
     return Kind(arrow, values, nested)
 
@@ -153,32 +170,84 @@ def kinds(finite: bool) -> st.SearchStrategy[Kind]:
     prims = st.sampled_from([*primitive_kinds(finite), DICTIONARY])
     lists = st.builds(_list_kind, prims, st.booleans())
     nested_lists = st.builds(_list_kind, lists, st.booleans())
-    structs = st.builds(_struct_kind, st.lists(prims | lists, min_size=1, max_size=3))
+    structs = st.builds(
+        _struct_kind,
+        st.lists(
+            st.tuples(prims | lists, st.sampled_from(["plain", "by_alias", "by_name"])),
+            min_size=1,
+            max_size=3,
+        ),
+    )
     return prims | lists | nested_lists | structs
+
+
+ALIASES = ("none", "alias", "validation_alias")
+"""How a generated field is named: by its field name only, or with one kind of alias."""
+
+COLUMN_SETS = {"lookup": ("lookup",), "name": ("name",), "both": ("lookup", "name"), "neither": ()}
+"""Which columns an aliased field gets: its alias, its field name, both, or neither."""
 
 
 @st.composite
 def models_and_tables(draw: st.DrawFn, finite: bool) -> tuple[type[BaseModel], pa.Table]:
+    """
+    A model of optional fields and a table for it, with aliases and alias config drawn too.
+
+    Each field ``c<n>`` has no alias, ``alias="a<n>"`` or ``validation_alias="v<n>"``, and the
+    model draws ``validate_by_name`` and ``validate_by_alias``. An aliased field's column is
+    named after the alias, the field name, both (with different values) or neither, in any
+    column order, so the tests check which column each path reads.
+
+    Not drawn, because arrowmodel's fast path differs from ``model_construct`` there (it picks
+    columns as validation does): a field-name column for an aliased field without
+    ``validate_by_name``, which ``model_construct`` reads and arrowmodel ignores; and a field
+    with both ``alias`` and ``validation_alias``, where arrowmodel reads only the latter.
+    """
     columns = draw(st.lists(kinds(finite), min_size=1, max_size=5))
     rows = draw(st.integers(0, 6))
-    names = [f"c{index}" for index in range(len(columns))]
-    model = create_model(  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
+    by_name = draw(st.booleans())
+    by_alias = draw(st.booleans()) if by_name else True  # Pydantic needs one of the two
+    fields: dict[str, Any] = {}
+    named_arrays: list[tuple[str, Any]] = []
+    for index, kind in enumerate(columns):
+        name = f"c{index}"
+        how = draw(st.sampled_from(ALIASES))
+        if how == "none":
+            fields[name] = (kind.annotation | None, None)
+            column_names = [name]
+        else:
+            lookup = f"{how[0]}{index}"
+            field = (
+                Field(None, alias=lookup)
+                if how == "alias"
+                else Field(None, validation_alias=lookup)
+            )
+            fields[name] = (kind.annotation | None, field)
+            sets = [key for key in COLUMN_SETS if by_name or key != "name"]
+            chosen = COLUMN_SETS[draw(st.sampled_from(sets))]
+            column_names = [lookup if which == "lookup" else name for which in chosen]
+        for column_name in column_names:
+            values = draw(st.lists(st.none() | kind.values, min_size=rows, max_size=rows))
+            named_arrays.append((column_name, pa.array(values, kind.arrow)))
+    assume(named_arrays)
+    named_arrays = draw(st.permutations(named_arrays))
+    model: type[BaseModel] = create_model(
         "Row",
-        __config__=CONFIG,
-        **{name: (kind.annotation | None, None) for name, kind in zip(names, columns, strict=True)},  # pyright: ignore[reportArgumentType]
+        __config__=ConfigDict(
+            val_json_bytes="base64", validate_by_name=by_name, validate_by_alias=by_alias
+        ),
+        **fields,
     )
-    arrays = [
-        pa.array(draw(st.lists(st.none() | kind.values, min_size=rows, max_size=rows)), kind.arrow)
-        for kind in columns
-    ]
-    table = pa.Table.from_arrays(arrays, names=names)
+    table = pa.Table.from_arrays(
+        [array for _, array in named_arrays], names=[name for name, _ in named_arrays]
+    )
     # pyarrow 24 builds invalid dictionary indices under a null struct row (index 0 into an
     # empty dictionary); that is a pyarrow bug, not input arrowmodel promises to handle.
     assume(_is_valid(table))
     if rows > 1 and draw(st.booleans()):
         cut = draw(st.integers(1, rows - 1))
         table = pa.concat_tables([table.slice(0, cut), table.slice(cut)])  # two batches
-    return cast("type[BaseModel]", model), table
+    return model, table
 
 
 def _is_valid(table: pa.Table) -> bool:
@@ -197,9 +266,17 @@ def _is_valid(table: pa.Table) -> bool:
 def _construct(model: type[BaseModel], row: dict[str, Any]) -> BaseModel:
     """``model_construct`` all the way down: a struct becomes the nested model, built alike."""
     values: dict[str, Any] = {}
-    for name, value in row.items():
-        values[name] = _construct_value(model.model_fields[name].annotation, value)
+    for key, value in row.items():
+        values[key] = _construct_value(_field_for_key(model, key).annotation, value)
     return model.model_construct(**values)
+
+
+def _field_for_key(model: type[BaseModel], key: str) -> Any:
+    """The field a row key names: by alias, validation alias or field name."""
+    for name, field in model.model_fields.items():
+        if key in (field.alias, field.validation_alias, name):
+            return field
+    raise KeyError(key)
 
 
 def _construct_value(annotation: Any, value: Any) -> Any:

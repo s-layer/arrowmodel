@@ -818,6 +818,17 @@ fn out_of_range(data_type: &DataType, row: usize) -> PyErr {
     ))
 }
 
+/// `err` from building a Python temporal value, with an `OverflowError` (a value
+/// chrono holds but Python's `timedelta` or `datetime` cannot) reported as
+/// [`out_of_range`], so every unrepresentable value raises the same `ValueError`.
+fn python_range(py: Python<'_>, err: PyErr, data_type: &DataType, row: usize) -> PyErr {
+    if err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+        out_of_range(data_type, row)
+    } else {
+        err
+    }
+}
+
 /// A Date64 value (milliseconds since the epoch) as a naive datetime.
 fn date64_naive(arr: &arrow_array::Date64Array, row: usize) -> PyResult<chrono::NaiveDateTime> {
     let ms = arr.value(row);
@@ -888,7 +899,23 @@ fn extract_naive_datetime(
 /// build a UTC-aware Python datetime first and then `astimezone(tz)` to shift it
 /// into the target zone. Attaching the ZoneInfo directly to the UTC wall-clock
 /// would re-interpret the numbers as local time and move the absolute instant.
+///
+/// A local time outside Python's datetime range raises [`out_of_range`]'s
+/// `ValueError`, like every other unrepresentable temporal value.
 fn extract_aware_datetime(
+    py: Python<'_>,
+    arr: &dyn Array,
+    row: usize,
+    unit: TimeUnit,
+    tz_obj: &PyObject,
+) -> PyResult<PyObject> {
+    localize(py, arr, row, unit, tz_obj).map_err(|e| python_range(py, e, arr.data_type(), row))
+}
+
+/// [`extract_aware_datetime`]'s work, leaving Python's `OverflowError` for a
+/// local time outside its datetime range as it is, so the validated path can
+/// send that instant as UTC instead (see [`aware_datetime_json`]).
+fn localize(
     py: Python<'_>,
     arr: &dyn Array,
     row: usize,
@@ -928,7 +955,7 @@ fn aware_datetime_json(
     if utc {
         return Ok(as_utc());
     }
-    let local = match extract_aware_datetime(py, arr, row, unit, tz_obj) {
+    let local = match localize(py, arr, row, unit, tz_obj) {
         Ok(local) => local,
         Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
             return Ok(as_utc());
@@ -957,7 +984,8 @@ fn extract_duration(
     unit: TimeUnit,
 ) -> PyResult<PyObject> {
     Ok(extract_duration_value(arr, row, unit)?
-        .into_pyobject(py)?
+        .into_pyobject(py)
+        .map_err(|e| python_range(py, e, arr.data_type(), row))?
         .into_any()
         .unbind())
 }

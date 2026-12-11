@@ -313,6 +313,54 @@ class TestOutOfRangeTemporal:
             ArrowModelConverter(Model, validate=validate).convert(batch)
 
 
+# Values chrono holds but Python's timedelta / datetime cannot.
+_PAST_PYTHON_RANGE = {
+    "duration_s_past_timedelta": (
+        pa.array([10**14], pa.int64()).view(pa.duration("s")),
+        datetime.timedelta,
+    ),
+    "aware_timestamp_year_20000": (
+        pa.array([570_000_000_000], pa.int64()).view(pa.timestamp("s", tz="UTC")),
+        datetime.datetime,
+    ),
+}
+
+
+class TestPastPythonRangeTemporal:
+    """A value inside chrono's range but outside Python's raises ValueError on both paths."""
+
+    @pytest.mark.parametrize("validate", [False, True])
+    @pytest.mark.parametrize("case", list(_PAST_PYTHON_RANGE))
+    def test_raises_value_error(self, case: str, validate: bool) -> None:
+        array, annotation = _PAST_PYTHON_RANGE[case]
+
+        class Model(BaseModel):
+            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+
+        batch = pa.record_batch({"value": array})
+        # The validated path raises Pydantic's ValidationError, a ValueError.
+        with pytest.raises(ValueError):  # noqa: PT011
+            ArrowModelConverter(Model, validate=validate).convert(batch)
+
+    def test_local_time_past_9999_fast_path(self) -> None:
+        """
+        An instant whose local time is past year 9999 raises ValueError on the fast path.
+
+        The UTC instant fits Python's datetime; ``astimezone`` overflows. The validated
+        path sends such an instant as UTC instead (see ``test_convert.py``).
+        """
+        instant = datetime.datetime(9999, 12, 31, 23, 0, tzinfo=datetime.UTC)
+        batch = pa.record_batch(
+            {"value": pa.array([instant], type=pa.timestamp("us", tz="Asia/Kolkata"))}
+        )
+
+        class Model(BaseModel):
+            value: datetime.datetime | None
+
+        with pytest.raises(ValueError, match="out of range"):
+            ArrowModelConverter(Model).convert(batch)
+
+
 # ---------------------------------------------------------------------------
 # Binary tests
 # ---------------------------------------------------------------------------
