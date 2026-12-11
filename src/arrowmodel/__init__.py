@@ -271,9 +271,13 @@ class ArrowModelConverter:
         Column names that occur more than once are treated as absent, as
         pyarrow's ``Schema.get_field_index`` does.
 
-        Returns ``field_specs``: list of ``(col_index, field_name, nested_model_cls)``
-        for Rust. ``nested_model_cls`` is non-None when the Pydantic field's
-        annotation is a BaseModel subclass (for Struct column conversion).
+        Returns ``field_specs``: list of ``(col_index, column_name, nested_model_cls)``
+        for Rust. Each row is keyed by the matched column names, as
+        ``to_pylist()`` would key it, and the fast path (``model_construct``) and
+        the validated path (``model_validate_json``) both resolve those names to
+        fields by alias, as Pydantic does. ``nested_model_cls`` is non-None when
+        the Pydantic field's annotation is a BaseModel subclass (for Struct
+        column conversion).
 
         Raises ValueError for missing required columns (SCHEMA-03).
         Extra Arrow columns are silently ignored (SCHEMA-04).
@@ -319,7 +323,7 @@ class ArrowModelConverter:
                 )
             # Detect nested BaseModel for Struct columns
             nested_model = _get_nested_model(field_info.annotation)
-            field_specs.append((col_idx, field_name, nested_model))
+            field_specs.append((col_idx, lookup_name, nested_model))
             resolved_fields.add(field_name)
 
         # Check for missing required fields

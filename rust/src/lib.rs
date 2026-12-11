@@ -12,8 +12,9 @@ mod construct;
 mod extract;
 mod stream;
 
-/// `(col_index, field_name, nested_model_cls)`, as built by
-/// `ArrowModelConverter._resolve_columns`.
+/// `(col_index, column_name, nested_model_cls)`, as built by
+/// `ArrowModelConverter._resolve_columns`. Rows are keyed by the column name;
+/// Pydantic resolves it to a field by alias on both paths.
 pub(crate) type FieldSpec = (usize, String, Option<PyObject>);
 
 /// The type a column decodes to: every dictionary-encoded or run-end encoded
@@ -85,14 +86,12 @@ pub(crate) fn make_constructor(
     if validate {
         return Ok(None);
     }
-    let field_names: Vec<&str> = field_specs
+    let keys: Vec<&str> = field_specs
         .iter()
         .map(|(_, name, _)| name.as_str())
         .collect();
     Ok(Some(construct::ModelConstructor::new(
-        py,
-        model_cls,
-        &field_names,
+        py, model_cls, &keys,
     )?))
 }
 
@@ -143,8 +142,8 @@ pub(crate) fn convert_batch(
             let validate_json = model_cls.getattr(pyo3::intern!(py, "model_validate_json"))?;
             for row in 0..rb.num_rows() {
                 let mut map = serde_json::Map::new();
-                for (extractor, (_, field_name, _)) in extractors.iter().zip(field_specs) {
-                    map.insert(field_name.clone(), extractor.extract_json_value(py, row)?);
+                for (extractor, (_, key, _)) in extractors.iter().zip(field_specs) {
+                    map.insert(key.clone(), extractor.extract_json_value(py, row)?);
                 }
                 let json_bytes = serde_json::to_vec(&map).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
