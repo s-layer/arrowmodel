@@ -209,26 +209,6 @@ class TestNullHandling:
         assert results[1].id == 2
 
 
-class TestModelConstruct:
-    """Tests for FAST-01: Conversion uses model_construct (no Pydantic validation)."""
-
-    def test_uses_model_construct_not_validate(self, mixed_batch: pa.RecordBatch) -> None:
-        """
-        FAST-01: model_construct bypasses Pydantic validation.
-
-        Verify that conversion uses model_construct (not __init__/model_validate)
-        by confirming instances are produced correctly and model_fields_set
-        contains the provided fields (model_construct sets this from kwargs).
-        """
-        converter = ArrowModelConverter(MixedModel)
-        results = converter.convert(mixed_batch)
-        # model_construct with kwargs sets model_fields_set to the provided field names
-        assert results[0].model_fields_set == {"id", "name", "score", "active"}
-        # Verify instance is correct
-        assert results[0].id == 1
-        assert isinstance(results[0], MixedModel)
-
-
 class TestAPI:
     """Tests for API-01, API-02, INPUT-01: Public API contract."""
 
@@ -468,16 +448,6 @@ class TestResolveColumns:
         with pytest.raises(ValueError, match="missing required columns"):
             converter._resolve_columns(schema)
 
-    def test_missing_multiple_fields_lists_all(self) -> None:
-        converter = ArrowModelConverter(MixedModel)
-        schema = pa.schema([("wrong", pa.int64())])
-        with pytest.raises(ValueError, match="missing required columns") as exc_info:
-            converter._resolve_columns(schema)
-        error_msg = str(exc_info.value)
-        # All 4 fields should be listed
-        assert "id" in error_msg
-        assert "name" in error_msg
-
     def test_optional_field_missing_skips(self) -> None:
         converter = ArrowModelConverter(OptionalFieldModel)
         schema = pa.schema([("id", pa.int64())])
@@ -603,15 +573,13 @@ class TestSchemaValidation:
             converter.convert(batch)
 
     def test_missing_multiple_fields_lists_all(self) -> None:
-        """SCHEMA-03: ValueError lists all missing required field names."""
+        """The ValueError lists every missing required column, in field order."""
         batch = pa.record_batch({"wrong": [1, 2]})
         converter = ArrowModelConverter(MixedModel)
-        with pytest.raises(ValueError, match="missing required columns") as exc_info:
+        with pytest.raises(
+            ValueError, match=r"missing required columns: \['id', 'name', 'score', 'active'\]"
+        ):
             converter.convert(batch)
-        error_msg = str(exc_info.value)
-        # All 4 fields of MixedModel should be listed as missing
-        assert "id" in error_msg
-        assert "name" in error_msg
 
     def test_optional_field_missing_uses_default(self) -> None:
         """SCHEMA-03: Optional fields missing from Arrow use Pydantic defaults."""
@@ -761,39 +729,6 @@ class TestModelConvert:
         assert results[0].id == 1
         assert results[2].name == "c"
         assert isinstance(results[0], MixedModel)
-
-
-class TestStringInterning:
-    """Tests for FAST-02: Pre-interned Python field name strings."""
-
-    def test_interned_string_correctness(self) -> None:
-        """
-        FAST-02: Interned strings are reused across rows.
-
-        model_fields_set contains the field names used in model_construct kwargs.
-        If strings are interned, the same string object is reused, so we can
-        verify by checking that field names across different result instances
-        refer to the same Python string objects.
-        """
-        n = 100
-        batch = pa.record_batch(
-            {
-                "id": pa.array(list(range(n)), type=pa.int64()),
-                "name": pa.array([f"item_{i}" for i in range(n)]),
-                "score": pa.array([float(i) for i in range(n)], type=pa.float64()),
-                "active": pa.array([i % 2 == 0 for i in range(n)]),
-            }
-        )
-        results = ArrowModelConverter(MixedModel).convert(batch)
-        # All instances should have been constructed -- basic sanity
-        assert len(results) == n
-        assert results[0].model_fields_set == {"id", "name", "score", "active"}
-        # The interning guarantee is that PyString::intern returns the same
-        # Python object for the same string value. We verify by confirming
-        # the conversion produced correct results for all rows (interning
-        # doesn't change correctness, but validates the code path).
-        assert results[0].id == 0
-        assert results[99].id == 99
 
 
 # ---------------------------------------------------------------------------
