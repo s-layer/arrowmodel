@@ -369,6 +369,11 @@ class ValidateByNameModel(BaseModel):
     user_id: int = Field(alias="userId")
 
 
+class SwappedAliasModel(BaseModel):
+    a: int = Field(alias="b")
+    b: int = Field(alias="c")
+
+
 class AliasPathModel(BaseModel):
     nested_val: str = Field(validation_alias=AliasPath("data", "value"))
 
@@ -505,58 +510,71 @@ class TestResolveColumns:
 class TestAliasResolution:
     """End-to-end tests for alias-aware conversion via ArrowModelConverter.convert()."""
 
-    def test_validation_alias_priority(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validation_alias_priority(self, validate: bool) -> None:
         """ALIAS-01: validation_alias str field matches Arrow column."""
         batch = pa.record_batch({"userId": [1, 2], "displayName": ["a", "b"]})
-        results = ArrowModelConverter(ValidationAliasModel).convert(batch)
+        results = ArrowModelConverter(ValidationAliasModel, validate=validate).convert(batch)
         assert len(results) == 2
         assert results[0].user_id == 1
         assert results[0].display_name == "a"
         assert results[1].user_id == 2
         assert results[1].display_name == "b"
 
-    def test_alias_fallback(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_fallback(self, validate: bool) -> None:
         """ALIAS-01: alias (no validation_alias) matches Arrow column."""
         batch = pa.record_batch({"userId": [1, 2], "displayName": ["a", "b"]})
-        results = ArrowModelConverter(AliasModel).convert(batch)
+        results = ArrowModelConverter(AliasModel, validate=validate).convert(batch)
         assert results[0].user_id == 1
         assert results[0].display_name == "a"
 
-    def test_field_name_fallback(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_field_name_fallback(self, validate: bool) -> None:
         """ALIAS-01: field_name used when no aliases."""
         batch = pa.record_batch({"id": [1], "name": ["x"], "score": [1.0], "active": [True]})
-        results = ArrowModelConverter(MixedModel).convert(batch)
+        results = ArrowModelConverter(MixedModel, validate=validate).convert(batch)
         assert results[0].id == 1
 
-    def test_mixed_alias_types(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_mixed_alias_types(self, validate: bool) -> None:
         """ALIAS-01: validation_alias, alias, and field_name all work together."""
         batch = pa.record_batch({"userId": [1], "displayName": ["a"], "email": ["x@y.z"]})
-        results = ArrowModelConverter(MixedAliasModel).convert(batch)
+        results = ArrowModelConverter(MixedAliasModel, validate=validate).convert(batch)
         assert results[0].user_id == 1
         assert results[0].display_name == "a"
         assert results[0].email == "x@y.z"
 
-    def test_populate_by_name(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_populate_by_name(self, validate: bool) -> None:
         """ALIAS-02: populate_by_name=True accepts both alias and field_name."""
         # With alias column name
         batch_alias = pa.record_batch({"userId": [1, 2]})
-        results = ArrowModelConverter(PopulateByNameModel).convert(batch_alias)
+        results = ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch_alias)
         assert results[0].user_id == 1
 
         # With field name column name
         batch_field = pa.record_batch({"user_id": [3, 4]})
-        results = ArrowModelConverter(PopulateByNameModel).convert(batch_field)
+        results = ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch_field)
         assert results[0].user_id == 3
 
-    def test_validate_by_name(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validate_by_name(self, validate: bool) -> None:
         """ALIAS-02: validate_by_name=True accepts both alias and field_name."""
         batch_alias = pa.record_batch({"userId": [1, 2]})
-        results = ArrowModelConverter(ValidateByNameModel).convert(batch_alias)
+        results = ArrowModelConverter(ValidateByNameModel, validate=validate).convert(batch_alias)
         assert results[0].user_id == 1
 
         batch_field = pa.record_batch({"user_id": [3, 4]})
-        results = ArrowModelConverter(ValidateByNameModel).convert(batch_field)
+        results = ArrowModelConverter(ValidateByNameModel, validate=validate).convert(batch_field)
         assert results[0].user_id == 3
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_naming_another_field(self, validate: bool) -> None:
+        """A field's alias may be another field's name; each column feeds its own field."""
+        batch = pa.record_batch({"b": [1], "c": [2]})
+        results = ArrowModelConverter(SwappedAliasModel, validate=validate).convert(batch)
+        assert results[0].model_dump() == {"a": 1, "b": 2}
 
     def test_alias_path_raises(self) -> None:
         """ALIAS-03: AliasPath raises NotImplementedError at init."""
