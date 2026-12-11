@@ -12,11 +12,11 @@ crate-type = ["cdylib"]
 # abi3-py311: build a single stable-ABI (abi3) wheel per platform that works on
 # CPython >= 3.11 (matches requires-python), so releases don't need one wheel per
 # minor version. Keeps the Python C API limited to the 3.11 stable subset.
-pyo3 = { version = "0.28", features = ["extension-module", "chrono", "abi3-py311"] }
-pyo3-arrow = "0.17"
-arrow-array = "58"
-arrow-schema = "58"
-arrow-cast = "58"
+pyo3 = { version = "0.30", features = ["extension-module", "chrono", "abi3-py311"] }
+pyo3-arrow = "0.21"
+arrow-array = "60"
+arrow-schema = "60"
+arrow-cast = "60"
 serde_json = "1"
 chrono = "0.4"
-base64 = "0.22"
+base64 = "0.23"
