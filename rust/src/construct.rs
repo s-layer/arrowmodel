@@ -55,8 +55,7 @@ pub type SharedConstructor = Arc<ModelConstructor>;
 
 impl ModelConstructor {
     /// Resolve the constructor for `model_cls` given the names its values will be
-    /// keyed by (Pydantic field names at the top level, Arrow field names for a
-    /// Struct). Calls into Python once.
+    /// keyed by (the Arrow column or Struct field names). Calls into Python once.
     pub fn new(py: Python<'_>, model_cls: &Bound<'_, PyAny>, keys: &[&str]) -> PyResult<Self> {
         let key_names: Vec<Py<PyString>> = keys
             .iter()

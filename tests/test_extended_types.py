@@ -1,19 +1,9 @@
 """
-Tests for Phase 6: Extended Arrow type support.
+Tests for the extended Arrow types.
 
-Covers requirement IDs:
-- EXT-FLOAT16: Float16 -> float
-- EXT-DEC128: Decimal128 -> Decimal
-- EXT-DEC256: Decimal256 -> Decimal
-- EXT-DEC32: Decimal32 -> Decimal
-- EXT-DEC64: Decimal64 -> Decimal
-- EXT-DATE64: Date64 -> datetime
-- EXT-TIME32: Time32 -> time
-- EXT-TIME64: Time64 -> time
-- EXT-BINARY: Binary/LargeBinary -> bytes
-- EXT-FSBINARY: FixedSizeBinary -> bytes
-- EXT-UTF8VIEW: Utf8View -> str
-- EXT-BINVIEW: BinaryView -> bytes
+Float16, Decimal32/64/128/256, Date64, Time32/Time64, Binary, LargeBinary,
+FixedSizeBinary, Utf8View, BinaryView, intervals, FixedSizeList, Map,
+run-end encoded and union columns.
 """
 
 from __future__ import annotations
@@ -271,6 +261,107 @@ class TestTime64:
 
 
 # ---------------------------------------------------------------------------
+# Out-of-range temporal values
+# ---------------------------------------------------------------------------
+
+
+_I64_MAX = 2**63 - 1
+
+# Each storage value is outside what Python (or chrono) can represent for the type.
+_OUT_OF_RANGE: dict[str, tuple[pa.Array[Any], Any]] = {
+    "timestamp": (pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s")), datetime.datetime),
+    "timestamp_tz": (
+        pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s", tz="Europe/Paris")),
+        datetime.datetime,
+    ),
+    "timestamp_utc": (
+        pa.array([_I64_MAX], pa.int64()).view(pa.timestamp("s", tz="UTC")),
+        datetime.datetime,
+    ),
+    "date32": (pa.array([2**31 - 1], pa.int32()).view(pa.date32()), datetime.date),
+    "date64": (pa.array([_I64_MAX], pa.int64()).view(pa.date64()), datetime.datetime),
+    "duration": (pa.array([_I64_MAX], pa.int64()).view(pa.duration("s")), datetime.timedelta),
+    "time32_s_past_midnight": (
+        pa.array([1_000_000], pa.int32()).view(pa.time32("s")),
+        datetime.time,
+    ),
+    "time32_ms_negative": (pa.array([-1], pa.int32()).view(pa.time32("ms")), datetime.time),
+    "time64_us_24h": (
+        pa.array([86_400_000_000], pa.int64()).view(pa.time64("us")),
+        datetime.time,
+    ),
+    "time64_ns_past_midnight": (
+        pa.array([1_000_000 * 10**9], pa.int64()).view(pa.time64("ns")),
+        datetime.time,
+    ),
+}
+
+
+class TestOutOfRangeTemporal:
+    """A non-null temporal value that can't be represented raises; it never becomes None."""
+
+    @pytest.mark.parametrize("validate", [False, True])
+    @pytest.mark.parametrize("case", list(_OUT_OF_RANGE))
+    def test_raises(self, case: str, validate: bool) -> None:
+        array, annotation = _OUT_OF_RANGE[case]
+
+        class Model(BaseModel):
+            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+
+        batch = pa.record_batch({"value": array})
+        with pytest.raises(ValueError, match="out of range"):
+            ArrowModelConverter(Model, validate=validate).convert(batch)
+
+
+# Values chrono holds but Python's timedelta / datetime cannot.
+_PAST_PYTHON_RANGE = {
+    "duration_s_past_timedelta": (
+        pa.array([10**14], pa.int64()).view(pa.duration("s")),
+        datetime.timedelta,
+    ),
+    "aware_timestamp_year_20000": (
+        pa.array([570_000_000_000], pa.int64()).view(pa.timestamp("s", tz="UTC")),
+        datetime.datetime,
+    ),
+}
+
+
+class TestPastPythonRangeTemporal:
+    """A value inside chrono's range but outside Python's raises ValueError on both paths."""
+
+    @pytest.mark.parametrize("validate", [False, True])
+    @pytest.mark.parametrize("case", list(_PAST_PYTHON_RANGE))
+    def test_raises_value_error(self, case: str, validate: bool) -> None:
+        array, annotation = _PAST_PYTHON_RANGE[case]
+
+        class Model(BaseModel):
+            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+
+        batch = pa.record_batch({"value": array})
+        # The validated path raises Pydantic's ValidationError, a ValueError.
+        with pytest.raises(ValueError):  # noqa: PT011
+            ArrowModelConverter(Model, validate=validate).convert(batch)
+
+    def test_local_time_past_9999_fast_path(self) -> None:
+        """
+        An instant whose local time is past year 9999 raises ValueError on the fast path.
+
+        The UTC instant fits Python's datetime; ``astimezone`` overflows. The validated
+        path sends such an instant as UTC instead (see ``test_convert.py``).
+        """
+        instant = datetime.datetime(9999, 12, 31, 23, 0, tzinfo=datetime.UTC)
+        batch = pa.record_batch(
+            {"value": pa.array([instant], type=pa.timestamp("us", tz="Asia/Kolkata"))}
+        )
+
+        class Model(BaseModel):
+            value: datetime.datetime | None
+
+        with pytest.raises(ValueError, match="out of range"):
+            ArrowModelConverter(Model).convert(batch)
+
+
+# ---------------------------------------------------------------------------
 # Binary tests
 # ---------------------------------------------------------------------------
 
@@ -355,12 +446,7 @@ class TestBinaryView:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for all new types
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Pydantic models for Plan 02 types
+# Models for interval, container, and union types
 # ---------------------------------------------------------------------------
 
 
@@ -404,7 +490,7 @@ class TestInterval:
 
 
 # ---------------------------------------------------------------------------
-# IntervalYearMonth tests (DEBT-01)
+# IntervalYearMonth tests
 # ---------------------------------------------------------------------------
 
 
@@ -428,7 +514,7 @@ class TestIntervalYearMonth:
 
 
 # ---------------------------------------------------------------------------
-# IntervalDayTime tests (DEBT-01)
+# IntervalDayTime tests
 # ---------------------------------------------------------------------------
 
 
@@ -557,7 +643,7 @@ class TestRunEndEncoded:
         assert results[4].name == "ccc"
 
     def test_ree_table_values(self, ree_batch: pa.RecordBatch) -> None:
-        """REE via Table input (convert_table path) also works after bug fix."""
+        """REE columns in a Table input are unpacked too."""
         table = pa.Table.from_batches([ree_batch])
         converter = ArrowModelConverter(NameModel)
         results = converter.convert(table)
@@ -618,7 +704,7 @@ class TestUnion:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for Plan 02 container types
+# Validated path: interval, container, and union types
 # ---------------------------------------------------------------------------
 
 
@@ -665,7 +751,7 @@ class TestValidatedContainerTypes:
 
 
 # ---------------------------------------------------------------------------
-# Validated path tests for all Plan 01 scalar types
+# Validated path: extended scalar types
 # ---------------------------------------------------------------------------
 
 

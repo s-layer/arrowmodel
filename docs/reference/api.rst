@@ -24,13 +24,14 @@ Pydantic ``BaseModel`` subclass with Arrow conversion classmethods. Subclassing
 :py:meth:`~arrowmodel.ArrowModel.convert` and
 :py:meth:`~arrowmodel.ArrowModel.iter` classmethods with no extra setup.
 
-An :py:class:`~arrowmodel.ArrowModelConverter` is compiled automatically when
-the subclass is defined (via ``__pydantic_init_subclass__``). The converter is
-cached as a class variable and reused on every call, so the alias-aware field
+Two :py:class:`~arrowmodel.ArrowModelConverter` instances, one for the fast
+path and one for ``validate=True``, are compiled automatically when the subclass
+is defined (via ``__pydantic_init_subclass__``). Each subclass keeps its own
+pair as class variables and reuses them on every call, so the alias-aware field
 mapping is built once, not on each conversion.
 
-``ArrowModel`` itself has no fields and no converter -- only concrete subclasses
-with at least one field get a converter.
+``ArrowModel`` itself has no fields and no converter -- only its subclasses get
+one.
 
 .. code-block:: python
 

@@ -2,7 +2,7 @@
 Arrow stream input: RecordBatchReader, Polars DataFrame, nanoarrow streams.
 
 Anything exporting ``__arrow_c_stream__`` converts like a pyarrow Table, with no
-pyarrow API used on the input itself (INPUT-02).
+pyarrow API used on the input itself.
 """
 
 from __future__ import annotations

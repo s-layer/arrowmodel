@@ -10,9 +10,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pyarrow as pa
-from pydantic import Field
+import pytest
+from pydantic import Field, ValidationError
 
-from arrowmodel import ArrowModel, ArrowModelConverter
+from arrowmodel import ArrowModel
 
 
 class SimpleUser(ArrowModel):
@@ -32,15 +33,6 @@ class AdminUser(SimpleUser):
 
 class TestArrowModel:
     """Tests for ArrowModel base class with convert/iter classmethods."""
-
-    def test_converter_created_at_definition_time(self) -> None:
-        """_arrow_converter is created when the subclass is defined, not lazily."""
-        assert hasattr(SimpleUser, "_arrow_converter")
-        assert isinstance(SimpleUser._arrow_converter, ArrowModelConverter)
-
-    def test_converter_uses_fast_path_by_default(self) -> None:
-        """Default converter has validate=False (fast path via model_construct)."""
-        assert SimpleUser._arrow_converter._validate is False
 
     def test_convert_returns_list_of_subclass_instances(self) -> None:
         """SubClass.convert(batch) returns list of SubClass instances."""
@@ -94,27 +86,21 @@ class TestArrowModel:
         assert all(isinstance(i, SimpleUser) for i in items)
         assert items[2].name == "c"
 
-    def test_convert_validate_true_uses_validated_path(self) -> None:
-        """convert(batch, validate=True) creates and caches a validating converter."""
-        batch = pa.record_batch(
-            {
-                "id": pa.array([1], type=pa.int64()),
-                "name": pa.array(["alice"]),
-                "score": pa.array([9.5], type=pa.float64()),
-            }
+    def test_convert_validate_true_validates(self) -> None:
+        """convert(batch, validate=True) rejects data the model's types don't accept."""
+        bad = pa.record_batch(
+            {"id": pa.array(["not a number"]), "name": pa.array(["alice"]), "score": [9.5]}
         )
-        # Remove any previously cached validated converter
-        if hasattr(SimpleUser, "_arrow_converter_validated"):
-            delattr(SimpleUser, "_arrow_converter_validated")
+        with pytest.raises(ValidationError):
+            SimpleUser.convert(bad, validate=True)
 
-        results = SimpleUser.convert(batch, validate=True)
-        assert len(results) == 1
-        assert isinstance(results[0], SimpleUser)
-        assert results[0].id == 1
-        # Validated converter should now be cached
-        assert hasattr(SimpleUser, "_arrow_converter_validated")
-        assert isinstance(SimpleUser._arrow_converter_validated, ArrowModelConverter)
-        assert SimpleUser._arrow_converter_validated._validate is True
+    def test_convert_validate_false_does_not_validate(self) -> None:
+        """The default fast path builds the instance without checking the types."""
+        bad = pa.record_batch(
+            {"id": pa.array(["not a number"]), "name": pa.array(["alice"]), "score": [9.5]}
+        )
+        results = SimpleUser.convert(bad)
+        assert results[0].id == "not a number"
 
     def test_convert_validate_false_uses_fast_path(self) -> None:
         """convert(batch, validate=False) uses the default fast converter."""
@@ -153,12 +139,6 @@ class TestArrowModel:
         import arrowmodel
 
         assert "ArrowModel" in arrowmodel.__all__
-
-    def test_subclass_of_subclass_gets_own_converter(self) -> None:
-        """Sub-subclass gets its own converter, distinct from parent's."""
-        assert hasattr(AdminUser, "_arrow_converter")
-        assert isinstance(AdminUser._arrow_converter, ArrowModelConverter)
-        assert AdminUser._arrow_converter is not SimpleUser._arrow_converter
 
     def test_subclass_of_subclass_convert(self) -> None:
         """Sub-subclass.convert() returns instances of the sub-subclass."""
@@ -216,8 +196,46 @@ class TestArrowModel:
             }
         )
         items = list(SimpleUser.iter(batch, validate=True))
-        assert len(items) == 2
+        assert [(i.id, i.name, i.score) for i in items] == [(1, "a", 1.0), (2, "b", 2.0)]
         assert all(isinstance(i, SimpleUser) for i in items)
+
+        bad = pa.record_batch(
+            {"id": pa.array(["not a number"]), "name": pa.array(["a"]), "score": [1.0]}
+        )
+        with pytest.raises(ValidationError):
+            list(SimpleUser.iter(bad, validate=True))
+
+
+class TestValidatedConverterPerSubclass:
+    """Each subclass converts to its own type on the validated path, whatever the call order."""
+
+    @staticmethod
+    def _classes() -> tuple[type[ArrowModel], type[ArrowModel]]:
+        # Fresh classes, so each test checks a subclass converts to its own type
+        # whatever the parent converted first.
+        class Parent(ArrowModel):
+            id: int
+
+        class Child(Parent):
+            role: str
+
+        return Parent, Child
+
+    def test_convert_after_parent(self) -> None:
+        parent, child = self._classes()
+        batch = pa.record_batch({"id": pa.array([1]), "role": pa.array(["admin"])})
+        parent.convert(batch, validate=True)
+        results = child.convert(batch, validate=True)
+        assert type(results[0]) is child
+        assert results[0].model_dump() == {"id": 1, "role": "admin"}
+
+    def test_iter_after_parent(self) -> None:
+        parent, child = self._classes()
+        batch = pa.record_batch({"id": pa.array([1]), "role": pa.array(["admin"])})
+        list(parent.iter(batch, validate=True))
+        items = list(child.iter(batch, validate=True))
+        assert type(items[0]) is child
+        assert items[0].model_dump() == {"id": 1, "role": "admin"}
 
 
 class FieldlessModel(ArrowModel):

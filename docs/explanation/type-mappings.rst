@@ -157,6 +157,11 @@ Date and time types
    ``datetime.datetime``. This follows Arrow's own semantics: Date32 stores
    days, Date64 stores milliseconds (with time component).
 
+A ``Time32`` or ``Time64`` value must be a time of day: a negative value, or one
+of 24 hours or more, raises ``ValueError``. So does a date, timestamp or
+duration too large for Python's types. A value that can't be converted is never
+returned as ``None``, which would look like a null.
+
 Timestamp types
 ----------------
 

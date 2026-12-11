@@ -13,9 +13,9 @@ use arrow_array::{
         TimestampNanosecondType, TimestampSecondType, UInt16Type, UInt32Type, UInt64Type,
         UInt8Type,
     },
-    Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray,
-    LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, MapArray, StringArray,
-    StringViewArray, StructArray, UnionArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
+    FixedSizeListArray, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, MapArray,
+    StringArray, StringViewArray, StructArray, UnionArray,
 };
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use pyo3::prelude::*;
@@ -48,7 +48,7 @@ pub enum ColumnExtractor<'a> {
     Date32(&'a arrow_array::Date32Array),
     TimestampNaive(&'a dyn Array, TimeUnit),
     /// The zone object, and whether the zone is UTC (the validated path then
-    /// formats the instant in Rust; see `to_json_value`).
+    /// formats the instant in Rust; see `aware_datetime_json`).
     TimestampAware(&'a dyn Array, TimeUnit, PyObject, bool),
     Duration(&'a dyn Array, TimeUnit),
     // Complex types
@@ -78,8 +78,8 @@ pub enum ColumnExtractor<'a> {
     Decimal64(&'a arrow_array::Decimal64Array, PyObject),
     // Extended temporal types
     Date64(&'a arrow_array::Date64Array),
-    Time32(&'a dyn Array, TimeUnit),
-    Time64(&'a dyn Array, TimeUnit),
+    /// Time32 (second, millisecond) or Time64 (microsecond, nanosecond).
+    Time(&'a dyn Array, TimeUnit),
     // Binary types
     Binary(&'a BinaryArray),
     LargeBinary(&'a LargeBinaryArray),
@@ -139,7 +139,7 @@ pub enum ModelPlan {
 
 /// Build the [`ModelPlan`] for a column subtree once, resolving the nested
 /// Pydantic model class for every Struct via a single walk. This is the only
-/// place that calls into Python (`arrowmodel._get_nested_model`); the row loop
+/// place that calls into Python (`arrowmodel._struct_child_models`); the row loop
 /// then reuses the result.
 ///
 /// `nested_model` is the model threaded in from the enclosing annotation (the
@@ -155,35 +155,24 @@ fn build_model_plan(
                 .ok_or_else(|| struct_no_model_err(fields))?
                 .clone_ref(py);
 
-            // Introspect the nested model class once to resolve each field's
-            // child model (import + attribute access happen a single time here,
-            // not per row).
-            let arrowmodel = py.import("arrowmodel")?;
-            let get_nested_model_fn = arrowmodel.getattr("_get_nested_model")?;
-            let model_fields = model_cls.bind(py).getattr("model_fields")?;
-
-            let mut children: Vec<ModelPlan> = Vec::with_capacity(fields.len());
-            for field in fields.iter() {
-                let child_nested_model: Option<PyObject> =
-                    if let Ok(field_info) = model_fields.get_item(field.name()) {
-                        let annotation = field_info.getattr("annotation")?;
-                        let result = get_nested_model_fn.call1((annotation,))?;
-                        if result.is_none() {
-                            None
-                        } else {
-                            Some(result.unbind())
-                        }
-                    } else {
-                        None
-                    };
-                children.push(build_model_plan(
-                    py,
-                    field.data_type(),
-                    child_nested_model.as_ref(),
-                )?);
-            }
-            // Resolve how to build instances from this Struct's fields once.
+            // Resolve each field's child model once (one Python call here, not
+            // per row), matching the Arrow field names to model fields by alias
+            // as model_construct does.
             let keys: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+            let child_models: Vec<Option<PyObject>> = py
+                .import("arrowmodel")?
+                .getattr("_struct_child_models")?
+                .call1((model_cls.bind(py), keys.clone()))?
+                .extract()?;
+
+            let children = fields
+                .iter()
+                .zip(&child_models)
+                .map(|(field, child_model)| {
+                    build_model_plan(py, field.data_type(), child_model.as_ref())
+                })
+                .collect::<PyResult<Vec<ModelPlan>>>()?;
+            // Resolve how to build instances from this Struct's fields once.
             let constructor = Arc::new(ModelConstructor::new(py, model_cls.bind(py), &keys)?);
             Ok(ModelPlan::Struct {
                 constructor,
@@ -248,7 +237,7 @@ fn struct_no_model_err(fields: &arrow_schema::Fields) -> PyErr {
 /// Returns a ColumnExtractor variant for efficient per-row value extraction.
 ///
 /// Dictionary columns should be pre-unpacked before calling this function.
-/// See `unpack_dictionary_columns` in lib.rs.
+/// See `unpack_columns` in lib.rs.
 ///
 /// `nested_model` is `Some(model_cls)` when the column is a Struct that should
 /// produce a nested Pydantic model instance. `None` for all other column types.
@@ -393,8 +382,10 @@ fn prepare_extractor_with_plan<'a>(
         DataType::Date64 => Ok(ColumnExtractor::Date64(as_primitive_array::<Date64Type>(
             col,
         ))),
-        DataType::Time32(unit) => Ok(ColumnExtractor::Time32(col, *unit)),
-        DataType::Time64(unit) => Ok(ColumnExtractor::Time64(col, *unit)),
+        DataType::Time32(unit @ (TimeUnit::Second | TimeUnit::Millisecond))
+        | DataType::Time64(unit @ (TimeUnit::Microsecond | TimeUnit::Nanosecond)) => {
+            Ok(ColumnExtractor::Time(col, *unit))
+        }
         // Binary types
         DataType::Binary => Ok(ColumnExtractor::Binary(
             col.as_any()
@@ -479,871 +470,233 @@ fn prepare_extractor_with_plan<'a>(
 }
 
 impl<'a> ColumnExtractor<'a> {
-    /// Extract the value at `row` as a PyObject.
-    /// Checks is_null(row) BEFORE accessing value(row) per NULL-01, NULL-03.
-    /// Returns py.None() for null values per NULL-02.
-    pub fn extract_value(&self, py: Python<'_>, row: usize) -> PyResult<PyObject> {
+    /// Whether `row` is null. A `NullArray` has no null buffer (its
+    /// `is_null()` is false), so the `Null` extractor answers true itself.
+    fn is_null(&self, row: usize) -> bool {
         match self {
-            ColumnExtractor::Int8(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Int16(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Int32(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Int64(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::UInt8(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::UInt16(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::UInt32(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::UInt64(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Float32(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Float64(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr.value(row).into_pyobject(py)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Boolean(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let val = arr.value(row);
-                    Ok(val.into_pyobject(py)?.to_owned().into_any().unbind())
-                }
-            }
-            ColumnExtractor::Utf8(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyString::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            ColumnExtractor::LargeUtf8(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyString::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            // --- Temporal types ---
-            ColumnExtractor::Date32(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    match arr.value_as_date(row) {
-                        Some(date) => Ok(date.into_pyobject(py)?.into_any().unbind()),
-                        None => Ok(py.None()),
-                    }
-                }
-            }
-            ColumnExtractor::TimestampNaive(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    extract_naive_datetime(py, *arr, row, *unit)
-                }
-            }
-            ColumnExtractor::TimestampAware(arr, unit, tz_obj, _) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    extract_aware_datetime(py, *arr, row, *unit, tz_obj)
-                }
-            }
-            ColumnExtractor::Duration(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    extract_duration(py, *arr, row, *unit)
-                }
-            }
-            // --- Complex types ---
-            ColumnExtractor::List(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let child_array = arr.value(row); // ArrayRef for this row's list
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<PyObject> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_value(py, j)?);
-                    }
-                    Ok(PyList::new(py, &items)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::LargeList(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let child_array = arr.value(row);
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<PyObject> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_value(py, j)?);
-                    }
-                    Ok(PyList::new(py, &items)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Struct(arr, children, constructor) => {
-                if arr.is_null(row) {
-                    Ok(py.None()) // null struct -> None for entire nested model (Pitfall 4)
-                } else {
-                    let values = children
-                        .iter()
-                        .map(|(_, extractor)| extractor.extract_value(py, row))
-                        .collect::<PyResult<Vec<_>>>()?;
-                    constructor.build(py, values)
-                }
-            }
-            // --- Extended scalar types ---
-            ColumnExtractor::Float16(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(arr
-                        .value(row)
-                        .to_f32()
-                        .into_pyobject(py)?
-                        .into_any()
-                        .unbind())
-                }
-            }
-            ColumnExtractor::Decimal128(arr, decimal_cls) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let s = arr.value_as_string(row);
-                    Ok(decimal_cls.bind(py).call1((s,))?.unbind())
-                }
-            }
-            ColumnExtractor::Decimal256(arr, decimal_cls) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let s = arr.value_as_string(row);
-                    Ok(decimal_cls.bind(py).call1((s,))?.unbind())
-                }
-            }
-            ColumnExtractor::Decimal32(arr, decimal_cls) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let s = arr.value_as_string(row);
-                    Ok(decimal_cls.bind(py).call1((s,))?.unbind())
-                }
-            }
-            ColumnExtractor::Decimal64(arr, decimal_cls) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let s = arr.value_as_string(row);
-                    Ok(decimal_cls.bind(py).call1((s,))?.unbind())
-                }
-            }
-            // --- Extended temporal types ---
-            ColumnExtractor::Date64(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let ms = arr.value(row);
-                    let secs = ms.div_euclid(1000);
-                    let nsec = (ms.rem_euclid(1000) as u32) * 1_000_000;
-                    match chrono::DateTime::from_timestamp(secs, nsec) {
-                        Some(utc) => Ok(utc.naive_utc().into_pyobject(py)?.into_any().unbind()),
-                        None => Ok(py.None()),
-                    }
-                }
-            }
-            ColumnExtractor::Time32(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    match unit {
-                        TimeUnit::Second => {
-                            let total_secs =
-                                as_primitive_array::<Time32SecondType>(*arr).value(row);
-                            let h = (total_secs / 3600) as u8;
-                            let m = ((total_secs % 3600) / 60) as u8;
-                            let s = (total_secs % 60) as u8;
-                            Ok(PyTime::new(py, h, m, s, 0, None)?.into_any().unbind())
-                        }
-                        TimeUnit::Millisecond => {
-                            let total_ms =
-                                as_primitive_array::<Time32MillisecondType>(*arr).value(row);
-                            let total_secs = total_ms / 1000;
-                            let us = ((total_ms % 1000) * 1000) as u32;
-                            let h = (total_secs / 3600) as u8;
-                            let m = ((total_secs % 3600) / 60) as u8;
-                            let s = (total_secs % 60) as u8;
-                            Ok(PyTime::new(py, h, m, s, us, None)?.into_any().unbind())
-                        }
-                        _ => Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                            "Time32 only supports Second and Millisecond units",
-                        )),
-                    }
-                }
-            }
-            ColumnExtractor::Time64(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    match unit {
-                        TimeUnit::Microsecond => {
-                            let total_us =
-                                as_primitive_array::<Time64MicrosecondType>(*arr).value(row);
-                            let total_secs = (total_us / 1_000_000) as i32;
-                            let us = (total_us % 1_000_000) as u32;
-                            let h = (total_secs / 3600) as u8;
-                            let m = ((total_secs % 3600) / 60) as u8;
-                            let s = (total_secs % 60) as u8;
-                            Ok(PyTime::new(py, h, m, s, us, None)?.into_any().unbind())
-                        }
-                        TimeUnit::Nanosecond => {
-                            let total_ns =
-                                as_primitive_array::<Time64NanosecondType>(*arr).value(row);
-                            let total_us = total_ns / 1000; // truncate to microsecond (Pitfall 4)
-                            let total_secs = (total_us / 1_000_000) as i32;
-                            let us = (total_us % 1_000_000) as u32;
-                            let h = (total_secs / 3600) as u8;
-                            let m = ((total_secs % 3600) / 60) as u8;
-                            let s = (total_secs % 60) as u8;
-                            Ok(PyTime::new(py, h, m, s, us, None)?.into_any().unbind())
-                        }
-                        _ => Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                            "Time64 only supports Microsecond and Nanosecond units",
-                        )),
-                    }
-                }
-            }
-            // --- Binary types ---
-            ColumnExtractor::Binary(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyBytes::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            ColumnExtractor::LargeBinary(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyBytes::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            ColumnExtractor::FixedSizeBinary(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyBytes::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            // --- View types ---
-            ColumnExtractor::Utf8View(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyString::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            ColumnExtractor::BinaryView(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    Ok(PyBytes::new(py, arr.value(row)).into_any().unbind())
-                }
-            }
-            // --- Interval types ---
-            ColumnExtractor::IntervalYearMonth(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let months = arr.value(row) as i64;
-                    let tuple = PyTuple::new(
-                        py,
-                        &[
-                            months.into_pyobject(py)?.into_any().unbind(),
-                            0i64.into_pyobject(py)?.into_any().unbind(),
-                            0i64.into_pyobject(py)?.into_any().unbind(),
-                        ],
-                    )?;
-                    Ok(tuple.into_any().unbind())
-                }
-            }
-            ColumnExtractor::IntervalDayTime(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let val = arr.value(row);
-                    let (days, ms) = IntervalDayTimeType::to_parts(val);
-                    let nanos = (ms as i64) * 1_000_000;
-                    let tuple = PyTuple::new(
-                        py,
-                        &[
-                            0i64.into_pyobject(py)?.into_any().unbind(),
-                            (days as i64).into_pyobject(py)?.into_any().unbind(),
-                            nanos.into_pyobject(py)?.into_any().unbind(),
-                        ],
-                    )?;
-                    Ok(tuple.into_any().unbind())
-                }
-            }
-            ColumnExtractor::IntervalMonthDayNano(arr) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let val = arr.value(row);
-                    let months = val.months as i64;
-                    let days = val.days as i64;
-                    let nanos = val.nanoseconds;
-                    let tuple = PyTuple::new(
-                        py,
-                        &[
-                            months.into_pyobject(py)?.into_any().unbind(),
-                            days.into_pyobject(py)?.into_any().unbind(),
-                            nanos.into_pyobject(py)?.into_any().unbind(),
-                        ],
-                    )?;
-                    Ok(tuple.into_any().unbind())
-                }
-            }
-            // --- Container types ---
-            ColumnExtractor::FixedSizeList(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let child_array = arr.value(row);
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<PyObject> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_value(py, j)?);
-                    }
-                    Ok(PyList::new(py, &items)?.into_any().unbind())
-                }
-            }
-            ColumnExtractor::Map(arr, key_dt, val_dt, key_plan, val_plan) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let entries = arr.value(row);
-                    let keys_arr = entries.column(0);
-                    let vals_arr = entries.column(1);
-                    // Each side uses its own pre-resolved plan (key_plan /
-                    // val_plan); the plan is non-None wherever the side is a
-                    // Struct, empty otherwise. No per-row Python introspection.
-                    let key_ext =
-                        prepare_extractor_with_plan(py, keys_arr.as_ref(), key_dt, key_plan)?;
-                    let val_ext =
-                        prepare_extractor_with_plan(py, vals_arr.as_ref(), val_dt, val_plan)?;
-                    let len = entries.len();
-                    let mut items: Vec<PyObject> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        let k = key_ext.extract_value(py, j)?;
-                        let v = val_ext.extract_value(py, j)?;
-                        let pair = PyTuple::new(py, &[k, v])?;
-                        items.push(pair.into_any().unbind());
-                    }
-                    Ok(PyList::new(py, &items)?.into_any().unbind())
-                }
-            }
-            // --- Union type ---
-            ColumnExtractor::Union(arr, type_map) => {
-                if arr.is_null(row) {
-                    Ok(py.None())
-                } else {
-                    let tid = arr.type_id(row);
-                    let child = arr.child(tid);
-                    let child_idx = match arr.offsets() {
-                        Some(_) => arr.value_offset(row), // Dense
-                        None => row,                      // Sparse
-                    };
-                    let child_dt = type_map
-                        .iter()
-                        .find(|(id, _)| *id == tid)
-                        .map(|(_, dt)| dt)
-                        .ok_or_else(|| {
-                            PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-                                "Unknown union type_id: {tid}"
-                            ))
-                        })?;
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child.as_ref(),
-                        child_dt,
-                        &ModelPlan::None,
-                    )?;
-                    child_ext.extract_value(py, child_idx)
-                }
-            }
-            // Null type -- always returns None unconditionally.
-            // Do NOT check is_null() -- NullArray has no physical null buffer
-            // so is_null() returns false (Pitfall 1 from research).
-            ColumnExtractor::Null => Ok(py.None()),
+            ColumnExtractor::Null => true,
+            ColumnExtractor::Int8(arr) => arr.is_null(row),
+            ColumnExtractor::Int16(arr) => arr.is_null(row),
+            ColumnExtractor::Int32(arr) => arr.is_null(row),
+            ColumnExtractor::Int64(arr) => arr.is_null(row),
+            ColumnExtractor::UInt8(arr) => arr.is_null(row),
+            ColumnExtractor::UInt16(arr) => arr.is_null(row),
+            ColumnExtractor::UInt32(arr) => arr.is_null(row),
+            ColumnExtractor::UInt64(arr) => arr.is_null(row),
+            ColumnExtractor::Float16(arr) => arr.is_null(row),
+            ColumnExtractor::Float32(arr) => arr.is_null(row),
+            ColumnExtractor::Float64(arr) => arr.is_null(row),
+            ColumnExtractor::Boolean(arr) => arr.is_null(row),
+            ColumnExtractor::Utf8(arr) => arr.is_null(row),
+            ColumnExtractor::LargeUtf8(arr) => arr.is_null(row),
+            ColumnExtractor::Utf8View(arr) => arr.is_null(row),
+            ColumnExtractor::Date32(arr) => arr.is_null(row),
+            ColumnExtractor::Date64(arr) => arr.is_null(row),
+            ColumnExtractor::TimestampNaive(arr, _)
+            | ColumnExtractor::TimestampAware(arr, _, _, _)
+            | ColumnExtractor::Duration(arr, _)
+            | ColumnExtractor::Time(arr, _) => arr.is_null(row),
+            ColumnExtractor::List(arr, _, _) => arr.is_null(row),
+            ColumnExtractor::LargeList(arr, _, _) => arr.is_null(row),
+            ColumnExtractor::FixedSizeList(arr, _, _) => arr.is_null(row),
+            ColumnExtractor::Struct(arr, _, _) => arr.is_null(row),
+            ColumnExtractor::Decimal128(arr, _) => arr.is_null(row),
+            ColumnExtractor::Decimal256(arr, _) => arr.is_null(row),
+            ColumnExtractor::Decimal32(arr, _) => arr.is_null(row),
+            ColumnExtractor::Decimal64(arr, _) => arr.is_null(row),
+            ColumnExtractor::Binary(arr) => arr.is_null(row),
+            ColumnExtractor::LargeBinary(arr) => arr.is_null(row),
+            ColumnExtractor::FixedSizeBinary(arr) => arr.is_null(row),
+            ColumnExtractor::BinaryView(arr) => arr.is_null(row),
+            ColumnExtractor::IntervalYearMonth(arr) => arr.is_null(row),
+            ColumnExtractor::IntervalDayTime(arr) => arr.is_null(row),
+            ColumnExtractor::IntervalMonthDayNano(arr) => arr.is_null(row),
+            ColumnExtractor::Map(arr, _, _, _, _) => arr.is_null(row),
+            ColumnExtractor::Union(arr, _) => arr.is_null(row),
         }
     }
 
-    /// Extract the value at `row` as a serde_json::Value for JSON serialization.
-    /// Used by the validated path (validate=True) to build JSON bytes per row.
-    /// Checks is_null(row) BEFORE accessing value(row).
-    /// Returns Value::Null for null values (key included, not omitted -- Pitfall 7).
-    pub fn extract_json_value(&self, py: Python<'_>, row: usize) -> Result<Value, PyErr> {
+    /// For a List, LargeList or FixedSizeList: the row's child array, with the
+    /// element type and plan to build its extractor from.
+    fn list_row(&self, row: usize) -> Option<(ArrayRef, &DataType, &ModelPlan)> {
         match self {
-            ColumnExtractor::Int8(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::Int16(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::Int32(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::Int64(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::UInt8(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::UInt16(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::UInt32(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            ColumnExtractor::UInt64(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Number(Number::from(arr.value(row))))
-                }
-            }
-            // Pitfall 5: Float NaN/Infinity -> Value::Null (not serde_json error)
-            ColumnExtractor::Float32(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let v = arr.value(row);
-                    if v.is_nan() || v.is_infinite() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Number::from_f64(v as f64)
-                            .map(Value::Number)
-                            .unwrap_or(Value::Null))
-                    }
-                }
-            }
-            ColumnExtractor::Float64(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let v = arr.value(row);
-                    if v.is_nan() || v.is_infinite() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Number::from_f64(v)
-                            .map(Value::Number)
-                            .unwrap_or(Value::Null))
-                    }
-                }
-            }
+            ColumnExtractor::List(arr, dt, plan) => Some((arr.value(row), dt, plan)),
+            ColumnExtractor::LargeList(arr, dt, plan) => Some((arr.value(row), dt, plan)),
+            ColumnExtractor::FixedSizeList(arr, dt, plan) => Some((arr.value(row), dt, plan)),
+            _ => None,
+        }
+    }
+
+    /// Extract the value at `row` as a Python object; `None` for a null.
+    pub fn extract_value(&self, py: Python<'_>, row: usize) -> PyResult<PyObject> {
+        if self.is_null(row) {
+            return Ok(py.None());
+        }
+        if let Some((child, dt, plan)) = self.list_row(row) {
+            let items = map_children(py, &child, dt, plan, |ext, j| ext.extract_value(py, j))?;
+            return Ok(PyList::new(py, &items)?.into_any().unbind());
+        }
+        let obj = match self {
+            ColumnExtractor::Int8(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::Int16(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::Int32(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::Int64(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::UInt8(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::UInt16(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::UInt32(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::UInt64(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::Float16(arr) => arr.value(row).to_f32().into_pyobject(py)?.into_any(),
+            ColumnExtractor::Float32(arr) => arr.value(row).into_pyobject(py)?.into_any(),
+            ColumnExtractor::Float64(arr) => arr.value(row).into_pyobject(py)?.into_any(),
             ColumnExtractor::Boolean(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Bool(arr.value(row)))
-                }
+                arr.value(row).into_pyobject(py)?.to_owned().into_any()
             }
-            ColumnExtractor::Utf8(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value(row).to_owned()))
-                }
-            }
-            ColumnExtractor::LargeUtf8(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value(row).to_owned()))
-                }
-            }
-            // --- Temporal types: format as ISO 8601 strings for Pydantic ---
-            ColumnExtractor::Date32(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    match arr.value_as_date(row) {
-                        Some(d) => Ok(Value::String(d.format("%Y-%m-%d").to_string())),
-                        None => Ok(Value::Null),
-                    }
-                }
-            }
+            ColumnExtractor::Utf8(arr) => PyString::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::LargeUtf8(arr) => PyString::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::Utf8View(arr) => PyString::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::Date32(arr) => arr
+                .value_as_date(row)
+                .ok_or_else(|| out_of_range(arr.data_type(), row))?
+                .into_pyobject(py)?
+                .into_any(),
+            ColumnExtractor::Date64(arr) => date64_naive(arr, row)?.into_pyobject(py)?.into_any(),
             ColumnExtractor::TimestampNaive(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    match extract_naive_dt_value(*arr, row, *unit) {
-                        Some(dt) => {
-                            Ok(Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
-                        }
-                        None => Ok(Value::Null),
-                    }
-                }
+                return extract_naive_datetime(py, *arr, row, *unit)
+            }
+            ColumnExtractor::TimestampAware(arr, unit, tz_obj, _) => {
+                return extract_aware_datetime(py, *arr, row, *unit, tz_obj)
+            }
+            ColumnExtractor::Duration(arr, unit) => return extract_duration(py, *arr, row, *unit),
+            ColumnExtractor::Time(arr, unit) => {
+                let (h, m, s, us) = time_parts(*arr, *unit, row)?;
+                PyTime::new(py, h, m, s, us, None)?.into_any()
+            }
+            ColumnExtractor::Struct(_, children, constructor) => {
+                let values = children
+                    .iter()
+                    .map(|(_, extractor)| extractor.extract_value(py, row))
+                    .collect::<PyResult<Vec<_>>>()?;
+                return constructor.build(py, values);
+            }
+            ColumnExtractor::Decimal128(arr, decimal_cls) => {
+                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
+            }
+            ColumnExtractor::Decimal256(arr, decimal_cls) => {
+                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
+            }
+            ColumnExtractor::Decimal32(arr, decimal_cls) => {
+                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
+            }
+            ColumnExtractor::Decimal64(arr, decimal_cls) => {
+                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
+            }
+            ColumnExtractor::Binary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::LargeBinary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::FixedSizeBinary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::BinaryView(arr) => PyBytes::new(py, arr.value(row)).into_any(),
+            ColumnExtractor::IntervalYearMonth(_)
+            | ColumnExtractor::IntervalDayTime(_)
+            | ColumnExtractor::IntervalMonthDayNano(_) => {
+                let (months, days, nanos) = self.interval_parts(row);
+                (months, days, nanos).into_pyobject(py)?.into_any()
+            }
+            ColumnExtractor::Map(arr, key_dt, val_dt, key_plan, val_plan) => {
+                // Each side uses its own pre-resolved plan, so no per-row
+                // Python introspection.
+                let entries = arr.value(row);
+                let key_ext =
+                    prepare_extractor_with_plan(py, entries.column(0).as_ref(), key_dt, key_plan)?;
+                let val_ext =
+                    prepare_extractor_with_plan(py, entries.column(1).as_ref(), val_dt, val_plan)?;
+                let items = (0..entries.len())
+                    .map(|j| {
+                        let pair = [key_ext.extract_value(py, j)?, val_ext.extract_value(py, j)?];
+                        Ok(PyTuple::new(py, pair)?.into_any().unbind())
+                    })
+                    .collect::<PyResult<Vec<PyObject>>>()?;
+                PyList::new(py, &items)?.into_any()
+            }
+            ColumnExtractor::Union(arr, type_map) => {
+                let (child_ext, child_idx) = union_child(py, arr, type_map, row)?;
+                return child_ext.extract_value(py, child_idx);
+            }
+            ColumnExtractor::Null
+            | ColumnExtractor::List(..)
+            | ColumnExtractor::LargeList(..)
+            | ColumnExtractor::FixedSizeList(..) => unreachable!("handled above"),
+        };
+        Ok(obj.unbind())
+    }
+
+    /// Extract the value at `row` as a `serde_json::Value`, for the validated
+    /// path's JSON row. A null is `Value::Null`: the key is kept, not omitted.
+    pub fn extract_json_value(&self, py: Python<'_>, row: usize) -> Result<Value, PyErr> {
+        if self.is_null(row) {
+            return Ok(Value::Null);
+        }
+        if let Some((child, dt, plan)) = self.list_row(row) {
+            let items = map_children(py, &child, dt, plan, |ext, j| ext.extract_json_value(py, j))?;
+            return Ok(Value::Array(items));
+        }
+        let value = match self {
+            ColumnExtractor::Int8(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::Int16(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::Int32(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::Int64(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::UInt8(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::UInt16(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::UInt32(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::UInt64(arr) => Value::from(arr.value(row)),
+            // JSON has no NaN or Infinity: they become null.
+            ColumnExtractor::Float16(arr) => float_json(arr.value(row).to_f64()),
+            ColumnExtractor::Float32(arr) => float_json(arr.value(row) as f64),
+            ColumnExtractor::Float64(arr) => float_json(arr.value(row)),
+            ColumnExtractor::Boolean(arr) => Value::Bool(arr.value(row)),
+            ColumnExtractor::Utf8(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::LargeUtf8(arr) => Value::from(arr.value(row)),
+            ColumnExtractor::Utf8View(arr) => Value::from(arr.value(row)),
+            // Temporal types go as ISO 8601 strings, which Pydantic parses.
+            ColumnExtractor::Date32(arr) => {
+                let date = arr
+                    .value_as_date(row)
+                    .ok_or_else(|| out_of_range(arr.data_type(), row))?;
+                Value::String(date.format("%Y-%m-%d").to_string())
+            }
+            ColumnExtractor::Date64(arr) => Value::String(
+                date64_naive(arr, row)?
+                    .format(NAIVE_DATETIME_FORMAT)
+                    .to_string(),
+            ),
+            ColumnExtractor::TimestampNaive(arr, unit) => {
+                let dt = extract_naive_dt_value(*arr, row, *unit)?;
+                Value::String(dt.format(NAIVE_DATETIME_FORMAT).to_string())
             }
             ColumnExtractor::TimestampAware(arr, unit, tz_obj, utc) => {
-                if arr.is_null(row) {
-                    return Ok(Value::Null);
-                }
-                // The instant as UTC, formatted in Rust.
-                let as_utc = || match extract_naive_dt_value(*arr, row, *unit) {
-                    Some(dt) => {
-                        let s = dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
-                        Value::String(format!("{s}+00:00"))
-                    }
-                    None => Value::Null,
-                };
-                // Send the instant in the column's zone, with that zone's
-                // offset, so the model gets the same wall clock and offset
-                // as the fast path and as `to_pylist()`. JSON carries an
-                // offset, not a zone name, so Pydantic builds a fixed-offset
-                // tzinfo. Sending the UTC wall clock with +00:00 kept the
-                // instant but changed the hour the model saw.
-                //
-                // A UTC column's local time is the UTC time, so it is formatted
-                // here with no Python call. The instant also goes as UTC when
-                // the local time falls outside Python's datetime range
-                // (OverflowError), and when the zone's offset has seconds
-                // (historic local mean time, e.g. +05:21:10), which Pydantic
-                // cannot parse: same instant, UTC clock.
-                if *utc {
-                    return Ok(as_utc());
-                }
-                let local = match extract_aware_datetime(py, *arr, row, *unit, tz_obj) {
-                    Ok(local) => local,
-                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
-                        return Ok(as_utc());
-                    }
-                    Err(e) => return Err(e),
-                };
-                let local = local.bind(py);
-                if local.is_none() {
-                    return Ok(Value::Null);
-                }
-                let offset: f64 = local
-                    .call_method0(pyo3::intern!(py, "utcoffset"))?
-                    .call_method0(pyo3::intern!(py, "total_seconds"))?
-                    .extract()?;
-                if offset % 60.0 == 0.0 {
-                    let iso: String = local
-                        .call_method0(pyo3::intern!(py, "isoformat"))?
-                        .extract()?;
-                    return Ok(Value::String(iso));
-                }
-                Ok(as_utc())
+                return aware_datetime_json(py, *arr, row, *unit, tz_obj, *utc)
             }
-            ColumnExtractor::Duration(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
+            ColumnExtractor::Duration(arr, unit) => Value::String(timedelta_to_iso8601(
+                &extract_duration_value(*arr, row, *unit)?,
+            )),
+            ColumnExtractor::Time(arr, unit) => {
+                let (h, m, s, us) = time_parts(*arr, *unit, row)?;
+                if us > 0 {
+                    Value::String(format!("{h:02}:{m:02}:{s:02}.{us:06}"))
                 } else {
-                    match extract_duration_value(*arr, row, *unit) {
-                        Some(td) => Ok(Value::String(timedelta_to_iso8601(&td))),
-                        None => Ok(Value::Null),
-                    }
+                    Value::String(format!("{h:02}:{m:02}:{s:02}"))
                 }
             }
-            // --- Complex types ---
-            ColumnExtractor::List(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let child_array = arr.value(row);
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<Value> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_json_value(py, j)?);
-                    }
-                    Ok(Value::Array(items))
+            ColumnExtractor::Struct(_, children, _) => {
+                let mut map = Map::new();
+                for (field_name, extractor) in children.iter() {
+                    let key = field_name.bind(py).to_str()?.to_owned();
+                    map.insert(key, extractor.extract_json_value(py, row)?);
                 }
+                Value::Object(map)
             }
-            ColumnExtractor::LargeList(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let child_array = arr.value(row);
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<Value> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_json_value(py, j)?);
-                    }
-                    Ok(Value::Array(items))
-                }
-            }
-            ColumnExtractor::Struct(_arr, children, _constructor) => {
-                if _arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let mut map = Map::new();
-                    for (field_name, extractor) in children.iter() {
-                        let key = field_name.bind(py).to_str()?.to_owned();
-                        let value = extractor.extract_json_value(py, row)?;
-                        map.insert(key, value);
-                    }
-                    Ok(Value::Object(map))
-                }
-            }
-            // --- Extended scalar types ---
-            ColumnExtractor::Float16(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let v = arr.value(row).to_f64();
-                    if v.is_nan() || v.is_infinite() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Number::from_f64(v)
-                            .map(Value::Number)
-                            .unwrap_or(Value::Null))
-                    }
-                }
-            }
-            ColumnExtractor::Decimal128(arr, _) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value_as_string(row)))
-                }
-            }
-            ColumnExtractor::Decimal256(arr, _) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value_as_string(row)))
-                }
-            }
-            ColumnExtractor::Decimal32(arr, _) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value_as_string(row)))
-                }
-            }
-            ColumnExtractor::Decimal64(arr, _) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value_as_string(row)))
-                }
-            }
-            // --- Extended temporal types ---
-            ColumnExtractor::Date64(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let ms = arr.value(row);
-                    let secs = ms.div_euclid(1000);
-                    let nsec = (ms.rem_euclid(1000) as u32) * 1_000_000;
-                    match chrono::DateTime::from_timestamp(secs, nsec) {
-                        Some(utc) => Ok(Value::String(
-                            utc.naive_utc().format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
-                        )),
-                        None => Ok(Value::Null),
-                    }
-                }
-            }
-            ColumnExtractor::Time32(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let (h, m, s, us) = match unit {
-                        TimeUnit::Second => {
-                            let total_secs =
-                                as_primitive_array::<Time32SecondType>(*arr).value(row);
-                            (
-                                (total_secs / 3600) as u8,
-                                ((total_secs % 3600) / 60) as u8,
-                                (total_secs % 60) as u8,
-                                0u32,
-                            )
-                        }
-                        TimeUnit::Millisecond => {
-                            let total_ms =
-                                as_primitive_array::<Time32MillisecondType>(*arr).value(row);
-                            let total_secs = total_ms / 1000;
-                            (
-                                (total_secs / 3600) as u8,
-                                ((total_secs % 3600) / 60) as u8,
-                                (total_secs % 60) as u8,
-                                ((total_ms % 1000) * 1000) as u32,
-                            )
-                        }
-                        _ => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                                "Time32 only supports Second and Millisecond units",
-                            ))
-                        }
-                    };
-                    if us > 0 {
-                        Ok(Value::String(format!(
-                            "{:02}:{:02}:{:02}.{:06}",
-                            h, m, s, us
-                        )))
-                    } else {
-                        Ok(Value::String(format!("{:02}:{:02}:{:02}", h, m, s)))
-                    }
-                }
-            }
-            ColumnExtractor::Time64(arr, unit) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let (h, m, s, us) = match unit {
-                        TimeUnit::Microsecond => {
-                            let total_us =
-                                as_primitive_array::<Time64MicrosecondType>(*arr).value(row);
-                            let total_secs = (total_us / 1_000_000) as i32;
-                            (
-                                (total_secs / 3600) as u8,
-                                ((total_secs % 3600) / 60) as u8,
-                                (total_secs % 60) as u8,
-                                (total_us % 1_000_000) as u32,
-                            )
-                        }
-                        TimeUnit::Nanosecond => {
-                            let total_ns =
-                                as_primitive_array::<Time64NanosecondType>(*arr).value(row);
-                            let total_us = total_ns / 1000; // truncate ns to us
-                            let total_secs = (total_us / 1_000_000) as i32;
-                            (
-                                (total_secs / 3600) as u8,
-                                ((total_secs % 3600) / 60) as u8,
-                                (total_secs % 60) as u8,
-                                (total_us % 1_000_000) as u32,
-                            )
-                        }
-                        _ => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                                "Time64 only supports Microsecond and Nanosecond units",
-                            ))
-                        }
-                    };
-                    if us > 0 {
-                        Ok(Value::String(format!(
-                            "{:02}:{:02}:{:02}.{:06}",
-                            h, m, s, us
-                        )))
-                    } else {
-                        Ok(Value::String(format!("{:02}:{:02}:{:02}", h, m, s)))
-                    }
-                }
-            }
-            // --- Binary types ---
+            ColumnExtractor::Decimal128(arr, _) => Value::String(arr.value_as_string(row)),
+            ColumnExtractor::Decimal256(arr, _) => Value::String(arr.value_as_string(row)),
+            ColumnExtractor::Decimal32(arr, _) => Value::String(arr.value_as_string(row)),
+            ColumnExtractor::Decimal64(arr, _) => Value::String(arr.value_as_string(row)),
             // Binary is emitted as a base64 string: raw bytes are not valid
             // UTF-8 and cannot round-trip through a JSON string. NOTE: Pydantic's
             // default decodes a JSON string into `bytes` as UTF-8, so a plain
@@ -1352,201 +705,203 @@ impl<'a> ColumnExtractor<'a> {
             // opt into base64 decoding (e.g. `pydantic.Base64Bytes`, or model
             // config `val_json_bytes="base64"`). The fast path returns raw bytes
             // directly and needs no such annotation.
-            ColumnExtractor::Binary(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    use base64::Engine;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(arr.value(row));
-                    Ok(Value::String(encoded))
-                }
-            }
-            ColumnExtractor::LargeBinary(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    use base64::Engine;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(arr.value(row));
-                    Ok(Value::String(encoded))
-                }
-            }
-            ColumnExtractor::FixedSizeBinary(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    use base64::Engine;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(arr.value(row));
-                    Ok(Value::String(encoded))
-                }
-            }
-            // --- View types ---
-            ColumnExtractor::Utf8View(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::String(arr.value(row).to_owned()))
-                }
-            }
-            ColumnExtractor::BinaryView(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    use base64::Engine;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(arr.value(row));
-                    Ok(Value::String(encoded))
-                }
-            }
-            // --- Interval types ---
-            ColumnExtractor::IntervalYearMonth(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let months = arr.value(row) as i64;
-                    Ok(Value::Array(vec![
-                        Value::Number(Number::from(months)),
-                        Value::Number(Number::from(0i64)),
-                        Value::Number(Number::from(0i64)),
-                    ]))
-                }
-            }
-            ColumnExtractor::IntervalDayTime(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let val = arr.value(row);
-                    let (days, ms) = IntervalDayTimeType::to_parts(val);
-                    let nanos = (ms as i64) * 1_000_000;
-                    Ok(Value::Array(vec![
-                        Value::Number(Number::from(0i64)),
-                        Value::Number(Number::from(days as i64)),
-                        Value::Number(Number::from(nanos)),
-                    ]))
-                }
-            }
-            ColumnExtractor::IntervalMonthDayNano(arr) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let val = arr.value(row);
-                    let months = val.months as i64;
-                    let days = val.days as i64;
-                    let nanos = val.nanoseconds;
-                    Ok(Value::Array(vec![
-                        Value::Number(Number::from(months)),
-                        Value::Number(Number::from(days)),
-                        Value::Number(Number::from(nanos)),
-                    ]))
-                }
-            }
-            // --- Container types ---
-            ColumnExtractor::FixedSizeList(arr, child_dt, child_plan) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let child_array = arr.value(row);
-                    let len = child_array.len();
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child_array.as_ref(),
-                        child_dt,
-                        child_plan,
-                    )?;
-                    let mut items: Vec<Value> = Vec::with_capacity(len);
-                    for j in 0..len {
-                        items.push(child_ext.extract_json_value(py, j)?);
-                    }
-                    Ok(Value::Array(items))
-                }
+            ColumnExtractor::Binary(arr) => base64_json(arr.value(row)),
+            ColumnExtractor::LargeBinary(arr) => base64_json(arr.value(row)),
+            ColumnExtractor::FixedSizeBinary(arr) => base64_json(arr.value(row)),
+            ColumnExtractor::BinaryView(arr) => base64_json(arr.value(row)),
+            ColumnExtractor::IntervalYearMonth(_)
+            | ColumnExtractor::IntervalDayTime(_)
+            | ColumnExtractor::IntervalMonthDayNano(_) => {
+                let (months, days, nanos) = self.interval_parts(row);
+                Value::Array(vec![months.into(), days.into(), nanos.into()])
             }
             ColumnExtractor::Map(arr, key_dt, val_dt, key_plan, val_plan) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let entries = arr.value(row);
-                    let keys_arr = entries.column(0);
-                    let vals_arr = entries.column(1);
-                    let key_ext =
-                        prepare_extractor_with_plan(py, keys_arr.as_ref(), key_dt, key_plan)?;
-                    let val_ext =
-                        prepare_extractor_with_plan(py, vals_arr.as_ref(), val_dt, val_plan)?;
-                    let len = entries.len();
-                    let mut items: Vec<Value> = Vec::with_capacity(len);
-                    for j in 0..len {
+                let entries = arr.value(row);
+                let key_ext =
+                    prepare_extractor_with_plan(py, entries.column(0).as_ref(), key_dt, key_plan)?;
+                let val_ext =
+                    prepare_extractor_with_plan(py, entries.column(1).as_ref(), val_dt, val_plan)?;
+                let items = (0..entries.len())
+                    .map(|j| {
                         let k = key_ext.extract_json_value(py, j)?;
                         let v = val_ext.extract_json_value(py, j)?;
-                        items.push(Value::Array(vec![k, v]));
-                    }
-                    Ok(Value::Array(items))
-                }
+                        Ok(Value::Array(vec![k, v]))
+                    })
+                    .collect::<PyResult<Vec<Value>>>()?;
+                Value::Array(items)
             }
-            // --- Union type ---
             ColumnExtractor::Union(arr, type_map) => {
-                if arr.is_null(row) {
-                    Ok(Value::Null)
-                } else {
-                    let tid = arr.type_id(row);
-                    let child = arr.child(tid);
-                    let child_idx = match arr.offsets() {
-                        Some(_) => arr.value_offset(row), // Dense
-                        None => row,                      // Sparse
-                    };
-                    let child_dt = type_map
-                        .iter()
-                        .find(|(id, _)| *id == tid)
-                        .map(|(_, dt)| dt)
-                        .ok_or_else(|| {
-                            PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-                                "Unknown union type_id: {tid}"
-                            ))
-                        })?;
-                    let child_ext = prepare_extractor_with_plan(
-                        py,
-                        child.as_ref(),
-                        child_dt,
-                        &ModelPlan::None,
-                    )?;
-                    child_ext.extract_json_value(py, child_idx)
-                }
+                let (child_ext, child_idx) = union_child(py, arr, type_map, row)?;
+                return child_ext.extract_json_value(py, child_idx);
             }
-            ColumnExtractor::Null => Ok(Value::Null),
+            ColumnExtractor::Null
+            | ColumnExtractor::List(..)
+            | ColumnExtractor::LargeList(..)
+            | ColumnExtractor::FixedSizeList(..) => unreachable!("handled above"),
+        };
+        Ok(value)
+    }
+
+    /// An interval as `(months, days, nanoseconds)`.
+    fn interval_parts(&self, row: usize) -> (i64, i64, i64) {
+        match self {
+            ColumnExtractor::IntervalYearMonth(arr) => (arr.value(row) as i64, 0, 0),
+            ColumnExtractor::IntervalDayTime(arr) => {
+                let (days, ms) = IntervalDayTimeType::to_parts(arr.value(row));
+                (0, days as i64, (ms as i64) * 1_000_000)
+            }
+            ColumnExtractor::IntervalMonthDayNano(arr) => {
+                let val = arr.value(row);
+                (val.months as i64, val.days as i64, val.nanoseconds)
+            }
+            _ => unreachable!("interval_parts called on a non-interval extractor"),
         }
     }
 }
 
-/// Extract a naive datetime from a timestamp column at the given row.
-/// Handles all TimeUnit variants (Second, Millisecond, Microsecond, Nanosecond).
-/// Nanosecond precision truncates to microsecond automatically via chrono.
+/// The format of a naive datetime sent to Pydantic as JSON.
+const NAIVE_DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
+
+/// Build an extractor for a container row's child array and map `f` over its rows.
+fn map_children<T>(
+    py: Python<'_>,
+    child: &ArrayRef,
+    child_dt: &DataType,
+    child_plan: &ModelPlan,
+    f: impl Fn(&ColumnExtractor<'_>, usize) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    let ext = prepare_extractor_with_plan(py, child.as_ref(), child_dt, child_plan)?;
+    (0..child.len()).map(|j| f(&ext, j)).collect()
+}
+
+/// The extractor for a union row's child, and the row to read in that child.
+fn union_child<'b>(
+    py: Python<'_>,
+    arr: &'b UnionArray,
+    type_map: &[(i8, DataType)],
+    row: usize,
+) -> PyResult<(ColumnExtractor<'b>, usize)> {
+    let tid = arr.type_id(row);
+    let child_idx = match arr.offsets() {
+        Some(_) => arr.value_offset(row), // Dense
+        None => row,                      // Sparse
+    };
+    let child_dt = type_map
+        .iter()
+        .find(|(id, _)| *id == tid)
+        .map(|(_, dt)| dt)
+        .ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!("Unknown union type_id: {tid}"))
+        })?;
+    let child_ext =
+        prepare_extractor_with_plan(py, arr.child(tid).as_ref(), child_dt, &ModelPlan::None)?;
+    Ok((child_ext, child_idx))
+}
+
+/// A float as a JSON number; NaN and infinity, which JSON cannot hold, as null.
+fn float_json(v: f64) -> Value {
+    Number::from_f64(v).map_or(Value::Null, Value::Number)
+}
+
+/// Bytes as a base64 JSON string.
+fn base64_json(bytes: &[u8]) -> Value {
+    use base64::Engine;
+    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The error for a non-null temporal value that has no Python (or chrono)
+/// representation. Raised rather than turned into `None`, which would read as a
+/// null that isn't there.
+fn out_of_range(data_type: &DataType, row: usize) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "{data_type} value at row {row} is out of range"
+    ))
+}
+
+/// `err` from building a Python temporal value, with an `OverflowError` (a value
+/// chrono holds but Python's `timedelta` or `datetime` cannot) reported as
+/// [`out_of_range`], so every unrepresentable value raises the same `ValueError`.
+fn python_range(py: Python<'_>, err: PyErr, data_type: &DataType, row: usize) -> PyErr {
+    if err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+        out_of_range(data_type, row)
+    } else {
+        err
+    }
+}
+
+/// A Date64 value (milliseconds since the epoch) as a naive datetime.
+fn date64_naive(arr: &arrow_array::Date64Array, row: usize) -> PyResult<chrono::NaiveDateTime> {
+    let ms = arr.value(row);
+    let secs = ms.div_euclid(1000);
+    let nsec = (ms.rem_euclid(1000) as u32) * 1_000_000;
+    chrono::DateTime::from_timestamp(secs, nsec)
+        .map(|utc| utc.naive_utc())
+        .ok_or_else(|| out_of_range(arr.data_type(), row))
+}
+
+/// A Time32 or Time64 value as `(hour, minute, second, microsecond)`.
+/// Nanoseconds are truncated to microseconds. A value outside one day
+/// (negative, or 24:00:00 or later) is an error.
+fn time_parts(arr: &dyn Array, unit: TimeUnit, row: usize) -> PyResult<(u8, u8, u8, u32)> {
+    let (value, per_second): (i64, i64) = match unit {
+        TimeUnit::Second => (
+            as_primitive_array::<Time32SecondType>(arr)
+                .value(row)
+                .into(),
+            1,
+        ),
+        TimeUnit::Millisecond => (
+            as_primitive_array::<Time32MillisecondType>(arr)
+                .value(row)
+                .into(),
+            1000,
+        ),
+        TimeUnit::Microsecond => (
+            as_primitive_array::<Time64MicrosecondType>(arr).value(row),
+            1_000_000,
+        ),
+        TimeUnit::Nanosecond => (
+            as_primitive_array::<Time64NanosecondType>(arr).value(row),
+            1_000_000_000,
+        ),
+    };
+    if !(0..86_400 * per_second).contains(&value) {
+        return Err(out_of_range(arr.data_type(), row));
+    }
+    let secs = value / per_second;
+    let us = (value % per_second) * 1_000_000 / per_second;
+    Ok((
+        (secs / 3600) as u8,
+        ((secs % 3600) / 60) as u8,
+        (secs % 60) as u8,
+        us as u32,
+    ))
+}
+
+/// A naive datetime from a timestamp column. Nanoseconds are truncated to
+/// microseconds by the conversion to Python.
 fn extract_naive_datetime(
     py: Python<'_>,
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
 ) -> PyResult<PyObject> {
-    let naive_dt = match unit {
-        TimeUnit::Second => as_primitive_array::<TimestampSecondType>(arr).value_as_datetime(row),
-        TimeUnit::Millisecond => {
-            as_primitive_array::<TimestampMillisecondType>(arr).value_as_datetime(row)
-        }
-        TimeUnit::Microsecond => {
-            as_primitive_array::<TimestampMicrosecondType>(arr).value_as_datetime(row)
-        }
-        TimeUnit::Nanosecond => {
-            as_primitive_array::<TimestampNanosecondType>(arr).value_as_datetime(row)
-        }
-    };
-    match naive_dt {
-        Some(dt) => Ok(dt.into_pyobject(py)?.into_any().unbind()),
-        None => Ok(py.None()),
-    }
+    Ok(extract_naive_dt_value(arr, row, unit)?
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
-/// Extract a timezone-aware datetime from a timestamp column at the given row.
+/// A timezone-aware datetime from a timestamp column.
 ///
 /// Arrow stores tz-aware timestamps as a UTC instant; the timezone is display
 /// metadata. `value_as_datetime` returns that instant as a UTC wall-clock, so we
 /// build a UTC-aware Python datetime first and then `astimezone(tz)` to shift it
 /// into the target zone. Attaching the ZoneInfo directly to the UTC wall-clock
 /// would re-interpret the numbers as local time and move the absolute instant.
+///
+/// A local time outside Python's datetime range raises [`out_of_range`]'s
+/// `ValueError`, like every other unrepresentable temporal value.
 fn extract_aware_datetime(
     py: Python<'_>,
     arr: &dyn Array,
@@ -1554,54 +909,85 @@ fn extract_aware_datetime(
     unit: TimeUnit,
     tz_obj: &PyObject,
 ) -> PyResult<PyObject> {
-    let naive_dt = match unit {
-        TimeUnit::Second => as_primitive_array::<TimestampSecondType>(arr).value_as_datetime(row),
-        TimeUnit::Millisecond => {
-            as_primitive_array::<TimestampMillisecondType>(arr).value_as_datetime(row)
-        }
-        TimeUnit::Microsecond => {
-            as_primitive_array::<TimestampMicrosecondType>(arr).value_as_datetime(row)
-        }
-        TimeUnit::Nanosecond => {
-            as_primitive_array::<TimestampNanosecondType>(arr).value_as_datetime(row)
-        }
-    };
-    match naive_dt {
-        Some(dt) => {
-            // dt is the UTC instant. Convert to a UTC-aware Python datetime
-            // (chrono truncates ns -> us per TEMP-05), then localize.
-            let py_utc = dt.and_utc().into_pyobject(py)?;
-            let localized = py_utc.call_method1("astimezone", (tz_obj.bind(py),))?;
-            Ok(localized.into_any().unbind())
-        }
-        None => Ok(py.None()),
-    }
+    localize(py, arr, row, unit, tz_obj).map_err(|e| python_range(py, e, arr.data_type(), row))
 }
 
-/// Extract a duration from a duration column at the given row.
-/// Handles all TimeUnit variants via chrono::TimeDelta.
+/// [`extract_aware_datetime`]'s work, leaving Python's `OverflowError` for a
+/// local time outside its datetime range as it is, so the validated path can
+/// send that instant as UTC instead (see [`aware_datetime_json`]).
+fn localize(
+    py: Python<'_>,
+    arr: &dyn Array,
+    row: usize,
+    unit: TimeUnit,
+    tz_obj: &PyObject,
+) -> PyResult<PyObject> {
+    let py_utc = extract_naive_dt_value(arr, row, unit)?
+        .and_utc()
+        .into_pyobject(py)?;
+    let localized = py_utc.call_method1("astimezone", (tz_obj.bind(py),))?;
+    Ok(localized.into_any().unbind())
+}
+
+/// A timezone-aware timestamp as an ISO 8601 JSON string.
+///
+/// The instant is sent in the column's zone, with that zone's offset, so the
+/// model gets the same wall clock and offset as the fast path and as
+/// `to_pylist()`. JSON carries an offset, not a zone name, so Pydantic builds a
+/// fixed-offset tzinfo. Sending the UTC wall clock with +00:00 kept the instant
+/// but changed the hour the model saw.
+///
+/// A UTC column's local time is the UTC time, so it is formatted here with no
+/// Python call. The instant also goes as UTC when the local time falls outside
+/// Python's datetime range (OverflowError), and when the zone's offset has
+/// seconds (historic local mean time, e.g. +05:21:10), which Pydantic cannot
+/// parse: same instant, UTC clock.
+fn aware_datetime_json(
+    py: Python<'_>,
+    arr: &dyn Array,
+    row: usize,
+    unit: TimeUnit,
+    tz_obj: &PyObject,
+    utc: bool,
+) -> PyResult<Value> {
+    let dt = extract_naive_dt_value(arr, row, unit)?;
+    let as_utc = || Value::String(format!("{}+00:00", dt.format(NAIVE_DATETIME_FORMAT)));
+    if utc {
+        return Ok(as_utc());
+    }
+    let local = match localize(py, arr, row, unit, tz_obj) {
+        Ok(local) => local,
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
+            return Ok(as_utc());
+        }
+        Err(e) => return Err(e),
+    };
+    let local = local.bind(py);
+    let offset: f64 = local
+        .call_method0(pyo3::intern!(py, "utcoffset"))?
+        .call_method0(pyo3::intern!(py, "total_seconds"))?
+        .extract()?;
+    if offset % 60.0 == 0.0 {
+        let iso: String = local
+            .call_method0(pyo3::intern!(py, "isoformat"))?
+            .extract()?;
+        return Ok(Value::String(iso));
+    }
+    Ok(as_utc())
+}
+
+/// A duration from a duration column, as a Python timedelta.
 fn extract_duration(
     py: Python<'_>,
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
 ) -> PyResult<PyObject> {
-    let td = match unit {
-        TimeUnit::Second => as_primitive_array::<DurationSecondType>(arr).value_as_duration(row),
-        TimeUnit::Millisecond => {
-            as_primitive_array::<DurationMillisecondType>(arr).value_as_duration(row)
-        }
-        TimeUnit::Microsecond => {
-            as_primitive_array::<DurationMicrosecondType>(arr).value_as_duration(row)
-        }
-        TimeUnit::Nanosecond => {
-            as_primitive_array::<DurationNanosecondType>(arr).value_as_duration(row)
-        }
-    };
-    match td {
-        Some(delta) => Ok(delta.into_pyobject(py)?.into_any().unbind()),
-        None => Ok(py.None()),
-    }
+    Ok(extract_duration_value(arr, row, unit)?
+        .into_pyobject(py)
+        .map_err(|e| python_range(py, e, arr.data_type(), row))?
+        .into_any()
+        .unbind())
 }
 
 /// Convert a chrono::TimeDelta to ISO 8601 duration string (PxDTxHxMxS).
@@ -1651,12 +1037,13 @@ fn timedelta_to_iso8601(td: &chrono::TimeDelta) -> String {
     result
 }
 
-/// Extract the naive datetime for a given timestamp row, returning a chrono::NaiveDateTime.
+/// The naive (UTC wall-clock) datetime of a timestamp row; an error when chrono
+/// cannot represent it.
 fn extract_naive_dt_value(
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
-) -> Option<chrono::NaiveDateTime> {
+) -> PyResult<chrono::NaiveDateTime> {
     match unit {
         TimeUnit::Second => as_primitive_array::<TimestampSecondType>(arr).value_as_datetime(row),
         TimeUnit::Millisecond => {
@@ -1669,14 +1056,15 @@ fn extract_naive_dt_value(
             as_primitive_array::<TimestampNanosecondType>(arr).value_as_datetime(row)
         }
     }
+    .ok_or_else(|| out_of_range(arr.data_type(), row))
 }
 
-/// Extract a duration value as chrono::TimeDelta for a given row.
+/// The duration of a duration row; an error when chrono cannot represent it.
 fn extract_duration_value(
     arr: &dyn Array,
     row: usize,
     unit: TimeUnit,
-) -> Option<chrono::TimeDelta> {
+) -> PyResult<chrono::TimeDelta> {
     match unit {
         TimeUnit::Second => as_primitive_array::<DurationSecondType>(arr).value_as_duration(row),
         TimeUnit::Millisecond => {
@@ -1689,4 +1077,5 @@ fn extract_duration_value(
             as_primitive_array::<DurationNanosecondType>(arr).value_as_duration(row)
         }
     }
+    .ok_or_else(|| out_of_range(arr.data_type(), row))
 }
