@@ -1386,6 +1386,21 @@ class TestStructTypes:
         # model_construct sets model_fields_set to the kwargs keys
         assert results[0].address.model_fields_set == {"city", "zip_code"}
 
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_struct_field_matched_by_alias(self, validate: bool) -> None:
+        """A nested model inside a Struct is found when its Arrow field matches by alias."""
+
+        class AliasedOuter(BaseModel):
+            inner: InnerModel = Field(alias="Inner")
+
+        class Top(BaseModel):
+            outer: AliasedOuter
+
+        inner = pa.StructArray.from_arrays([pa.array([10])], names=["x"])
+        batch = pa.record_batch({"outer": pa.StructArray.from_arrays([inner], names=["Inner"])})
+        results = ArrowModelConverter(Top, validate=validate).convert(batch)
+        assert results[0].outer.inner == InnerModel(x=10)
+
 
 class TestListOfModel:
     """CPLX-03: nested Pydantic models inside List/FixedSizeList/Map containers."""
