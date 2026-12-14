@@ -208,3 +208,6 @@ rust/Cargo.lock
 !.claude/skills/verify/
 .opencode/
 .agents/
+
+# doc-writer deslop scan snapshots (scratch)
+.doc-writer/.deslop/

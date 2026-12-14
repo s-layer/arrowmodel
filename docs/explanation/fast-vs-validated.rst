@@ -36,6 +36,9 @@ The two paths at a glance
    * - Field constraints
      - Skipped
      - Enforced
+   * - Columns read for an aliased field
+     - ``alias``, then ``validation_alias``, then the field name
+     - What ``model_validate`` reads (see :ref:`how-to-work-with-aliases`)
    * - Speed
      - About 3x faster than ``to_pylist()`` + ``model_construct`` for flat schemas
      - About 2.5x slower than the fast path (JSON round-trip + validation)

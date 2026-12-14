@@ -6,10 +6,11 @@
 How to Work with Aliases
 ========================
 
-When Arrow column names do not match Pydantic field names -- camelCase columns
-versus snake_case fields, for example -- arrowmodel resolves the mapping using
-Pydantic's alias system. This guide covers the alias types that work, the ones
-that do not, and how to configure ``populate_by_name`` for maximum flexibility.
+When your Arrow column names differ from your Pydantic field names (camelCase
+columns and snake_case fields, say), arrowmodel maps one to the other with the
+aliases you already declare on the model. Below: which column each conversion
+path reads, the alias types you can use, the ones you can't, and how
+``populate_by_name`` lets one model read either spelling.
 
 Alias resolution priority
 -------------------------
@@ -36,6 +37,12 @@ path reports ``userId`` missing. And a field with both an ``alias`` and a
 ``validation_alias`` reads the ``alias`` column on the fast path and the
 ``validation_alias`` column on the validated path. Give such a field only one of
 the two columns if you switch between paths and want the same values.
+
+.. versionchanged:: 1.3.0
+   The fast path now reads columns the way ``model_construct`` does. Before
+   1.3.0 it used the validated path's rules, so it ignored an aliased field's
+   field-name column (without ``populate_by_name``) and read only the
+   ``validation_alias`` of a field that also has an ``alias``.
 
 Use validation_alias
 --------------------
@@ -115,8 +122,8 @@ Accept both alias and field name with populate_by_name
 By default, the validated path only looks for the alias (or
 ``validation_alias``) when one is set. If your Arrow data sometimes uses the
 alias and sometimes uses the Python field name, enable ``populate_by_name`` (or
-``validate_by_name``) in the model config. The fast path already falls back to
-the field name, so the setting matters for ``validate=True``:
+``validate_by_name``) in the model config. Only ``validate=True`` needs it: the
+fast path falls back to the field name anyway:
 
 .. code-block:: python
 
@@ -144,7 +151,7 @@ both columns are present, the alias takes priority on both paths.
 
 With ``validate_by_alias=False`` (and ``validate_by_name=True``), Pydantic's
 validation ignores aliases, so ``validate=True`` reads only the field-name
-column, and a batch that has only the alias column raises ``ValueError`` for the
+column. A batch with only the alias column then raises ``ValueError`` for the
 missing column. The fast path still reads the alias column first, as
 ``model_construct`` does.
 
