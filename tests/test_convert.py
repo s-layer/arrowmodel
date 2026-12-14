@@ -350,6 +350,26 @@ class SwappedAliasModel(BaseModel):
     b: int = Field(alias="c")
 
 
+class AliasDefaultModel(BaseModel):
+    user_id: int = Field(-1, alias="userId")
+
+
+class AliasAndValidationAliasModel(BaseModel):
+    x: int = Field(alias="A", validation_alias="V")
+
+
+class AliasAndValidationAliasByNameModel(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+    x: int = Field(alias="A", validation_alias="V")
+
+
+class SharedColumnModel(BaseModel):
+    """Field ``a``'s alias is field ``b``'s name, so both fields look for column ``b``."""
+
+    a: int = Field(alias="b")
+    b: int = 0
+
+
 class AliasPathModel(BaseModel):
     nested_val: str = Field(validation_alias=AliasPath("data", "value"))
 
@@ -578,6 +598,113 @@ class TestAliasResolution:
         batch = pa.record_batch({"user_id": [3]})
         results = ArrowModelConverter(NameOnlyModel, validate=validate).convert(batch)
         assert results[0].user_id == 3
+
+    def test_alias_field_name_column_fast_path(self) -> None:
+        """
+        The fast path reads an aliased field's field-name column, as ``model_construct`` does.
+
+        ``model_construct`` falls back to the field name whatever the config, so a
+        batch with only ``user_id`` fills the field even without ``populate_by_name``.
+        """
+        batch = pa.record_batch({"user_id": [3], "display_name": ["d"]})
+        expected = AliasModel.model_construct(**batch.to_pylist()[0])
+        assert (expected.user_id, expected.display_name) == (3, "d")
+        results = ArrowModelConverter(AliasModel).convert(batch)
+        assert results[0].model_dump() == {"user_id": 3, "display_name": "d"}
+        assert results[0].model_fields_set == expected.model_fields_set
+
+    def test_alias_field_name_column_validated_raises(self) -> None:
+        """Without ``validate_by_name``, the validated path does not read the field-name column."""
+        batch = pa.record_batch({"user_id": [3], "display_name": ["d"]})
+        with pytest.raises(ValueError, match="'userId', 'displayName'"):
+            ArrowModelConverter(AliasModel, validate=True).convert(batch)
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_field_name_column_with_default(self, validate: bool) -> None:
+        """
+        A defaulted aliased field: the fast path reads ``user_id``, validation ignores it.
+
+        Each path gives what its Pydantic call gives on the ``to_pylist()`` row, including
+        ``model_fields_set``.
+        """
+        batch = pa.record_batch({"user_id": [3]})
+        row = batch.to_pylist()[0]
+        expected = (
+            AliasDefaultModel.model_validate(row)
+            if validate
+            else AliasDefaultModel.model_construct(**row)
+        )
+        results = ArrowModelConverter(AliasDefaultModel, validate=validate).convert(batch)
+        assert results[0].user_id == expected.user_id == (-1 if validate else 3)
+        assert results[0].model_fields_set == expected.model_fields_set
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_and_validation_alias_both_columns(self, validate: bool) -> None:
+        """
+        With ``alias`` and ``validation_alias``, each path reads the column its Pydantic call reads.
+
+        ``model_construct`` tries the alias first; validation uses only the validation alias.
+        """
+        batch = pa.record_batch({"A": [1], "V": [2], "x": [3]})
+        row = batch.to_pylist()[0]
+        model = AliasAndValidationAliasModel
+        expected = model.model_validate(row) if validate else model.model_construct(**row)
+        results = ArrowModelConverter(model, validate=validate).convert(batch)
+        assert results[0].x == expected.x == (2 if validate else 1)
+
+    @pytest.mark.parametrize(
+        ("columns", "expected"),
+        [({"A": [1]}, 1), ({"V": [2]}, 2), ({"x": [3]}, 3), ({"V": [2], "x": [3]}, 2)],
+    )
+    def test_alias_and_validation_alias_fast_path_fallbacks(
+        self, columns: dict[str, list[int]], expected: int
+    ) -> None:
+        """The fast path falls back from the alias to the validation alias to the field name."""
+        batch = pa.record_batch(columns)
+        reference = AliasAndValidationAliasModel.model_construct(**batch.to_pylist()[0])
+        assert reference.x == expected
+        results = ArrowModelConverter(AliasAndValidationAliasModel).convert(batch)
+        assert results[0].x == expected
+
+    @pytest.mark.parametrize("columns", [{"A": [1]}, {"x": [3]}])
+    def test_alias_and_validation_alias_validated_reads_validation_alias_only(
+        self, columns: dict[str, list[int]]
+    ) -> None:
+        """Validation ignores ``alias`` once ``validation_alias`` is set, so neither counts."""
+        batch = pa.record_batch(columns)
+        with pytest.raises(ValueError, match="'V'"):
+            ArrowModelConverter(AliasAndValidationAliasModel, validate=True).convert(batch)
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_and_validation_alias_by_name(self, validate: bool) -> None:
+        """With ``validate_by_name``, validation reads the field name after the validation alias."""
+        model = AliasAndValidationAliasByNameModel
+        for columns in ({"A": [1], "x": [3]}, {"V": [2], "x": [3]}):
+            batch = pa.record_batch(columns)
+            row = batch.to_pylist()[0]
+            expected = model.model_validate(row) if validate else model.model_construct(**row)
+            results = ArrowModelConverter(model, validate=validate).convert(batch)
+            assert results[0].x == expected.x
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_column_read_by_two_fields(self, validate: bool) -> None:
+        """
+        A column two fields look for goes where Pydantic sends it.
+
+        Validation gives it to both fields; ``model_construct`` gives it to the first
+        field only (it pops the keyword), so ``b`` keeps its default.
+        """
+        batch = pa.record_batch({"b": [7]})
+        row = batch.to_pylist()[0]
+        model = SharedColumnModel
+        expected = model.model_validate(row) if validate else model.model_construct(**row)
+        results = ArrowModelConverter(model, validate=validate).convert(batch)
+        assert (
+            results[0].model_dump()
+            == expected.model_dump()
+            == ({"a": 7, "b": 7} if validate else {"a": 7, "b": 0})
+        )
+        assert results[0].model_fields_set == expected.model_fields_set
 
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""
