@@ -616,31 +616,32 @@ both type-check, but neither holds record batches and both raise
 
 ----
 
-_build_field_map
-----------------
+_column_lookups
+---------------
 
 .. code-block:: python
 
-   def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]: ...
+   def _column_lookups(model_class: type[BaseModel], *, validate: bool) -> dict[str, list[str]]: ...
 
-Build the ``{arrow_column_name: pydantic_field_name}`` mapping for a Pydantic
-model class. This is the alias resolution logic that
+List, for each field of a Pydantic model class, the Arrow column names it reads,
+first choice first. This is the alias resolution that
 :py:class:`~arrowmodel.ArrowModelConverter` uses internally.
 
 You rarely need to call this directly. It is exposed for introspection and
-debugging -- for example, to inspect how arrowmodel will map your Arrow column
-names before running a conversion.
+debugging: for example, to check which Arrow columns a conversion will read
+before running it.
 
-**Alias resolution priority:**
+Each field reads the first name on its list that names a column. The lists
+follow the Pydantic call each path stands for:
 
-1. ``validation_alias`` (if set and is a ``str``)
-2. ``alias`` (if set)
-3. Field name (fallback)
-
-When ``populate_by_name=True`` or ``validate_by_name=True`` is set in
-``model_config``, both the alias and the field name are accepted as Arrow
-column names. The alias entry takes priority if both are present in the Arrow
-schema.
+- **Fast path** (``validate=False``), as ``model_construct``: the ``alias``,
+  then the ``validation_alias``, then the field name, whatever the model
+  config.
+- **Validated path** (``validate=True``), as ``model_validate``: the
+  ``validation_alias``, or the ``alias`` if there is no ``validation_alias``, or
+  the field name if the field has neither. ``populate_by_name=True`` or
+  ``validate_by_name=True`` adds the field name after the alias.
+  ``validate_by_alias=False`` leaves only the field name.
 
 **Parameters:**
 
@@ -653,10 +654,13 @@ schema.
      - Description
    * - ``model_class``
      - ``type[BaseModel]``
-     - The Pydantic v2 model class to build the field map for.
+     - The Pydantic v2 model class to list the column names for.
+   * - ``validate``
+     - ``bool`` (keyword-only)
+     - ``False`` for the fast path's lookups, ``True`` for the validated path's.
 
-**Returns:** ``dict[str, str]`` -- a dictionary mapping Arrow column names
-(lookup keys) to Pydantic field names (values).
+**Returns:** ``dict[str, list[str]]`` -- each Pydantic field name, mapped to the
+Arrow column names it reads in priority order.
 
 **Raises:**
 
@@ -668,7 +672,7 @@ schema.
 .. code-block:: python
 
    from pydantic import BaseModel, Field
-   from arrowmodel import _build_field_map
+   from arrowmodel import _column_lookups
 
 
    class Event(BaseModel):
@@ -677,13 +681,17 @@ schema.
        payload: str
 
 
-   field_map = _build_field_map(Event)
-   # {'eventId': 'event_id', 'type': 'event_type', 'payload': 'payload'}
+   _column_lookups(Event, validate=True)
+   # {'event_id': ['eventId'], 'event_type': ['type'], 'payload': ['payload']}
+
+   _column_lookups(Event, validate=False)
+   # {'event_id': ['eventId', 'event_id'], 'event_type': ['type', 'event_type'],
+   #  'payload': ['payload']}
 
 .. code-block:: python
 
    from pydantic import BaseModel, ConfigDict, Field
-   from arrowmodel import _build_field_map
+   from arrowmodel import _column_lookups
 
 
    class FlexModel(BaseModel):
@@ -691,9 +699,9 @@ schema.
        user_id: int = Field(alias="userId")
 
 
-   field_map = _build_field_map(FlexModel)
-   # {'userId': 'user_id', 'user_id': 'user_id'}
-   # Both 'userId' and 'user_id' Arrow columns will resolve to the user_id field.
+   _column_lookups(FlexModel, validate=True)
+   # {'user_id': ['userId', 'user_id']}
+   # Either column fills user_id; if both are present, 'userId' wins.
 
 ----
 

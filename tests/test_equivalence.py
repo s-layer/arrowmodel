@@ -181,11 +181,9 @@ def kinds(finite: bool) -> st.SearchStrategy[Kind]:
     return prims | lists | nested_lists | structs
 
 
-ALIASES = ("none", "alias", "validation_alias")
-"""How a generated field is named: by its field name only, or with one kind of alias."""
-
-COLUMN_SETS = {"lookup": ("lookup",), "name": ("name",), "both": ("lookup", "name"), "neither": ()}
-"""Which columns an aliased field gets: its alias, its field name, both, or neither."""
+ALIASES = ("none", "alias", "validation_alias", "both")
+"""How a generated field is named: by its field name only, or with an alias, a validation alias
+or both."""
 
 
 @st.composite
@@ -193,15 +191,12 @@ def models_and_tables(draw: st.DrawFn, finite: bool) -> tuple[type[BaseModel], p
     """
     A model of optional fields and a table for it, with aliases and alias config drawn too.
 
-    Each field ``c<n>`` has no alias, ``alias="a<n>"`` or ``validation_alias="v<n>"``, and the
-    model draws ``validate_by_name`` and ``validate_by_alias``. An aliased field's column is
-    named after the alias, the field name, both (with different values) or neither, in any
-    column order, so the tests check which column each path reads.
-
-    Not drawn, because arrowmodel's fast path differs from ``model_construct`` there (it picks
-    columns as validation does): a field-name column for an aliased field without
-    ``validate_by_name``, which ``model_construct`` reads and arrowmodel ignores; and a field
-    with both ``alias`` and ``validation_alias``, where arrowmodel reads only the latter.
+    Each field ``c<n>`` has no alias, ``alias="a<n>"``, ``validation_alias="v<n>"`` or both,
+    and the model draws ``validate_by_name`` and ``validate_by_alias``. An aliased field gets
+    columns named after any subset of its alias, validation alias and field name (each with
+    its own values), in any column order, whatever the config: so the tests check which
+    column each path reads, including the ones only ``model_construct`` reads (a field-name
+    column without ``validate_by_name``, an alias column beside a validation alias).
     """
     columns = draw(st.lists(kinds(finite), min_size=1, max_size=5))
     rows = draw(st.integers(0, 6))
@@ -212,20 +207,16 @@ def models_and_tables(draw: st.DrawFn, finite: bool) -> tuple[type[BaseModel], p
     for index, kind in enumerate(columns):
         name = f"c{index}"
         how = draw(st.sampled_from(ALIASES))
-        if how == "none":
-            fields[name] = (kind.annotation | None, None)
-            column_names = [name]
-        else:
-            lookup = f"{how[0]}{index}"
-            field = (
-                Field(None, alias=lookup)
-                if how == "alias"
-                else Field(None, validation_alias=lookup)
-            )
-            fields[name] = (kind.annotation | None, field)
-            sets = [key for key in COLUMN_SETS if by_name or key != "name"]
-            chosen = COLUMN_SETS[draw(st.sampled_from(sets))]
-            column_names = [lookup if which == "lookup" else name for which in chosen]
+        alias = f"a{index}" if how in ("alias", "both") else None
+        validation_alias = f"v{index}" if how in ("validation_alias", "both") else None
+        field = Field(None, alias=alias, validation_alias=validation_alias)
+        fields[name] = (kind.annotation | None, field)
+        lookups = [key for key in (alias, validation_alias) if key is not None]
+        column_names = (
+            [name]
+            if how == "none"
+            else draw(st.lists(st.sampled_from([*lookups, name]), unique=True))
+        )
         for column_name in column_names:
             values = draw(st.lists(st.none() | kind.values, min_size=rows, max_size=rows))
             named_arrays.append((column_name, pa.array(values, kind.arrow)))

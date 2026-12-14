@@ -23,7 +23,7 @@ from pydantic import (
     ValidationError,
 )
 
-from arrowmodel import ArrowModelConverter, _build_field_map, model_convert
+from arrowmodel import ArrowModelConverter, _column_lookups, model_convert
 
 
 class IntModel(BaseModel):
@@ -350,6 +350,26 @@ class SwappedAliasModel(BaseModel):
     b: int = Field(alias="c")
 
 
+class AliasDefaultModel(BaseModel):
+    user_id: int = Field(-1, alias="userId")
+
+
+class AliasAndValidationAliasModel(BaseModel):
+    x: int = Field(alias="A", validation_alias="V")
+
+
+class AliasAndValidationAliasByNameModel(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+    x: int = Field(alias="A", validation_alias="V")
+
+
+class SharedColumnModel(BaseModel):
+    """Field ``a``'s alias is field ``b``'s name, so both fields look for column ``b``."""
+
+    a: int = Field(alias="b")
+    b: int = 0
+
+
 class AliasPathModel(BaseModel):
     nested_val: str = Field(validation_alias=AliasPath("data", "value"))
 
@@ -372,54 +392,101 @@ class OptionalFieldModel(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# _build_field_map and _resolve_columns
+# _column_lookups and _resolve_columns
 # ---------------------------------------------------------------------------
 
 
-class TestBuildFieldMap:
-    """Tests for _build_field_map: alias resolution logic."""
+class TestColumnLookups:
+    """
+    Tests for _column_lookups: the columns each field reads, first choice first.
+
+    ``validate=True`` follows ``model_validate``; ``validate=False`` follows
+    ``model_construct``, which tries the alias, the validation alias, then the field name.
+    """
 
     def test_validation_alias_str_returns_alias_to_field(self) -> None:
-        result = _build_field_map(ValidationAliasModel)
-        assert result == {"userId": "user_id", "displayName": "display_name"}
+        assert _column_lookups(ValidationAliasModel, validate=True) == {
+            "user_id": ["userId"],
+            "display_name": ["displayName"],
+        }
+        assert _column_lookups(ValidationAliasModel, validate=False) == {
+            "user_id": ["userId", "user_id"],
+            "display_name": ["displayName", "display_name"],
+        }
 
     def test_alias_fallback_returns_alias_to_field(self) -> None:
-        result = _build_field_map(AliasModel)
-        assert result == {"userId": "user_id", "displayName": "display_name"}
+        assert _column_lookups(AliasModel, validate=True) == {
+            "user_id": ["userId"],
+            "display_name": ["displayName"],
+        }
+        assert _column_lookups(AliasModel, validate=False) == {
+            "user_id": ["userId", "user_id"],
+            "display_name": ["displayName", "display_name"],
+        }
 
-    def test_no_alias_returns_field_name_to_field_name(self) -> None:
-        result = _build_field_map(MixedModel)
-        assert result == {"id": "id", "name": "name", "score": "score", "active": "active"}
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_no_alias_returns_field_name_to_field_name(self, validate: bool) -> None:
+        assert _column_lookups(MixedModel, validate=validate) == {
+            "id": ["id"],
+            "name": ["name"],
+            "score": ["score"],
+            "active": ["active"],
+        }
 
-    def test_alias_path_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_path_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasPath"):
-            _build_field_map(AliasPathModel)
+            _column_lookups(AliasPathModel, validate=validate)
 
-    def test_alias_choices_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_choices_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasChoices"):
-            _build_field_map(AliasChoicesModel)
+            _column_lookups(AliasChoicesModel, validate=validate)
 
-    def test_alias_generator_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_generator_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasGenerator"):
-            _build_field_map(AliasGeneratorModel)
+            _column_lookups(AliasGeneratorModel, validate=validate)
 
-    def test_populate_by_name_adds_both_entries(self) -> None:
-        result = _build_field_map(PopulateByNameModel)
-        assert "userId" in result
-        assert "user_id" in result
-        assert result["userId"] == "user_id"
-        assert result["user_id"] == "user_id"
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_populate_by_name_adds_both_entries(self, validate: bool) -> None:
+        assert _column_lookups(PopulateByNameModel, validate=validate) == {
+            "user_id": ["userId", "user_id"]
+        }
 
-    def test_validate_by_name_adds_both_entries(self) -> None:
-        result = _build_field_map(ValidateByNameModel)
-        assert "userId" in result
-        assert "user_id" in result
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validate_by_name_adds_both_entries(self, validate: bool) -> None:
+        assert _column_lookups(ValidateByNameModel, validate=validate) == {
+            "user_id": ["userId", "user_id"]
+        }
 
-    def test_populate_by_name_does_not_overwrite_alias(self) -> None:
-        """Alias entry should win over field_name entry when they collide."""
-        result = _build_field_map(PopulateByNameModel)
-        # "userId" -> "user_id" is the alias mapping, it must remain
-        assert result["userId"] == "user_id"
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_populate_by_name_does_not_overwrite_alias(self, validate: bool) -> None:
+        """The alias comes before the field name, so it wins when both columns exist."""
+        assert _column_lookups(PopulateByNameModel, validate=validate)["user_id"][0] == "userId"
+
+    def test_validate_by_alias_false(self) -> None:
+        """Validation ignores the alias under this config; model_construct does not."""
+        assert _column_lookups(NameOnlyModel, validate=True) == {"user_id": ["user_id"]}
+        assert _column_lookups(NameOnlyModel, validate=False) == {"user_id": ["userId", "user_id"]}
+
+    def test_alias_and_validation_alias(self) -> None:
+        """Validation reads only the validation alias; model_construct tries all three."""
+        assert _column_lookups(AliasAndValidationAliasModel, validate=True) == {"x": ["V"]}
+        assert _column_lookups(AliasAndValidationAliasModel, validate=False) == {
+            "x": ["A", "V", "x"]
+        }
+        assert _column_lookups(AliasAndValidationAliasByNameModel, validate=True) == {
+            "x": ["V", "x"]
+        }
+
+    def test_alias_equal_to_field_name_listed_once(self) -> None:
+        class Same(BaseModel):
+            model_config = ConfigDict(validate_by_name=True)
+            x: int = Field(alias="x")
+
+        assert _column_lookups(Same, validate=True) == {"x": ["x"]}
+        assert _column_lookups(Same, validate=False) == {"x": ["x"]}
 
 
 class TestResolveColumns:
@@ -578,6 +645,211 @@ class TestAliasResolution:
         batch = pa.record_batch({"user_id": [3]})
         results = ArrowModelConverter(NameOnlyModel, validate=validate).convert(batch)
         assert results[0].user_id == 3
+
+    def test_alias_field_name_column_fast_path(self) -> None:
+        """
+        The fast path reads an aliased field's field-name column, as ``model_construct`` does.
+
+        ``model_construct`` falls back to the field name whatever the config, so a
+        batch with only ``user_id`` fills the field even without ``populate_by_name``.
+        """
+        batch = pa.record_batch({"user_id": [3], "display_name": ["d"]})
+        expected = AliasModel.model_construct(**batch.to_pylist()[0])
+        assert (expected.user_id, expected.display_name) == (3, "d")
+        results = ArrowModelConverter(AliasModel).convert(batch)
+        assert results[0].model_dump() == {"user_id": 3, "display_name": "d"}
+        assert results[0].model_fields_set == expected.model_fields_set
+
+    def test_alias_field_name_column_validated_raises(self) -> None:
+        """Without ``validate_by_name``, the validated path does not read the field-name column."""
+        batch = pa.record_batch({"user_id": [3], "display_name": ["d"]})
+        with pytest.raises(ValueError, match="'userId', 'displayName'"):
+            ArrowModelConverter(AliasModel, validate=True).convert(batch)
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_field_name_column_with_default(self, validate: bool) -> None:
+        """
+        A defaulted aliased field: the fast path reads ``user_id``, validation ignores it.
+
+        Each path gives what its Pydantic call gives on the ``to_pylist()`` row, including
+        ``model_fields_set``.
+        """
+        batch = pa.record_batch({"user_id": [3]})
+        row = batch.to_pylist()[0]
+        expected = (
+            AliasDefaultModel.model_validate(row)
+            if validate
+            else AliasDefaultModel.model_construct(**row)
+        )
+        results = ArrowModelConverter(AliasDefaultModel, validate=validate).convert(batch)
+        assert results[0].user_id == expected.user_id == (-1 if validate else 3)
+        assert results[0].model_fields_set == expected.model_fields_set
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_and_validation_alias_both_columns(self, validate: bool) -> None:
+        """
+        With ``alias`` and ``validation_alias``, each path reads the column its Pydantic call reads.
+
+        ``model_construct`` tries the alias first; validation uses only the validation alias.
+        """
+        batch = pa.record_batch({"A": [1], "V": [2], "x": [3]})
+        row = batch.to_pylist()[0]
+        model = AliasAndValidationAliasModel
+        expected = model.model_validate(row) if validate else model.model_construct(**row)
+        results = ArrowModelConverter(model, validate=validate).convert(batch)
+        assert results[0].x == expected.x == (2 if validate else 1)
+
+    @pytest.mark.parametrize(
+        ("columns", "expected"),
+        [({"A": [1]}, 1), ({"V": [2]}, 2), ({"x": [3]}, 3), ({"V": [2], "x": [3]}, 2)],
+    )
+    def test_alias_and_validation_alias_fast_path_fallbacks(
+        self, columns: dict[str, list[int]], expected: int
+    ) -> None:
+        """The fast path falls back from the alias to the validation alias to the field name."""
+        batch = pa.record_batch(columns)
+        reference = AliasAndValidationAliasModel.model_construct(**batch.to_pylist()[0])
+        assert reference.x == expected
+        results = ArrowModelConverter(AliasAndValidationAliasModel).convert(batch)
+        assert results[0].x == expected
+
+    @pytest.mark.parametrize("columns", [{"A": [1]}, {"x": [3]}])
+    def test_alias_and_validation_alias_validated_reads_validation_alias_only(
+        self, columns: dict[str, list[int]]
+    ) -> None:
+        """Validation ignores ``alias`` once ``validation_alias`` is set, so neither counts."""
+        batch = pa.record_batch(columns)
+        with pytest.raises(ValueError, match="'V'"):
+            ArrowModelConverter(AliasAndValidationAliasModel, validate=True).convert(batch)
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_and_validation_alias_by_name(self, validate: bool) -> None:
+        """With ``validate_by_name``, validation reads the field name after the validation alias."""
+        model = AliasAndValidationAliasByNameModel
+        for columns in ({"A": [1], "x": [3]}, {"V": [2], "x": [3]}):
+            batch = pa.record_batch(columns)
+            row = batch.to_pylist()[0]
+            expected = model.model_validate(row) if validate else model.model_construct(**row)
+            results = ArrowModelConverter(model, validate=validate).convert(batch)
+            assert results[0].x == expected.x
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_column_read_by_two_fields(self, validate: bool) -> None:
+        """
+        A column two fields look for goes where Pydantic sends it.
+
+        Validation gives it to both fields; ``model_construct`` gives it to the first
+        field only (it pops the keyword), so ``b`` keeps its default.
+        """
+        batch = pa.record_batch({"b": [7]})
+        row = batch.to_pylist()[0]
+        model = SharedColumnModel
+        expected = model.model_validate(row) if validate else model.model_construct(**row)
+        results = ArrowModelConverter(model, validate=validate).convert(batch)
+        assert (
+            results[0].model_dump()
+            == expected.model_dump()
+            == ({"a": 7, "b": 7} if validate else {"a": 7, "b": 0})
+        )
+        assert results[0].model_fields_set == expected.model_fields_set
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_missing_column_read_by_two_fields_raises(self, validate: bool) -> None:
+        """
+        A required field whose alias is another field's name still counts as missing.
+
+        The old ``{column: field}`` map kept only one field per column name, so the
+        required ``a`` (alias ``b``) went unchecked and no ``ValueError`` was raised.
+        """
+        batch = pa.record_batch({"z": [1]})
+        with pytest.raises(ValueError, match=r"missing required columns: \['b'\]\."):
+            ArrowModelConverter(SharedColumnModel, validate=validate).convert(batch)
+
+    def test_missing_column_named_once_for_two_fields(self) -> None:
+        """Two required fields looking for one absent column name it once in the error."""
+
+        class BothRequired(BaseModel):
+            a: int = Field(alias="b")
+            b: int
+
+        batch = pa.record_batch({"z": [1]})
+        with pytest.raises(ValueError, match=r"missing required columns: \['b'\]\."):
+            ArrowModelConverter(BothRequired, validate=True).convert(batch)
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_column_taken_by_earlier_required_field(self, validate: bool) -> None:
+        """
+        On the fast path a required field whose only column an earlier field took is left out.
+
+        ``model_construct`` pops ``b`` for ``a``, so ``b`` is not set and no error is raised;
+        validation reads ``b`` for both fields.
+        """
+
+        class BothRequired(BaseModel):
+            a: int = Field(alias="b")
+            b: int
+
+        batch = pa.record_batch({"b": [7]})
+        row = batch.to_pylist()[0]
+        expected = (
+            BothRequired.model_validate(row) if validate else BothRequired.model_construct(**row)
+        )
+        result = ArrowModelConverter(BothRequired, validate=validate).convert(batch)[0]
+        assert result.__dict__ == expected.__dict__ == ({"a": 7, "b": 7} if validate else {"a": 7})
+        assert result.model_fields_set == expected.model_fields_set
+
+    def test_struct_column_read_by_two_fields_validated(self) -> None:
+        """
+        On the validated path a Struct column two fields read takes the model of either.
+
+        ``a`` reads ``b`` as a dict, ``b`` as ``Inner``; the Struct still needs ``Inner`` to
+        be converted, whichever field comes first.
+        """
+
+        class Inner(BaseModel):
+            v: int
+
+        class DictFirst(BaseModel):
+            a: dict[str, Any] = Field(alias="b")
+            b: Inner
+
+        batch = pa.record_batch({"b": pa.array([{"v": 1}])})
+        expected = DictFirst.model_validate(batch.to_pylist()[0])
+        result = ArrowModelConverter(DictFirst, validate=True).convert(batch)[0]
+        assert result.model_dump() == expected.model_dump() == {"a": {"v": 1}, "b": {"v": 1}}
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_duplicated_lookup_column_does_not_fall_back(self, validate: bool) -> None:
+        """
+        A field whose preferred column name is duplicated does not read a later name instead.
+
+        Pydantic would read the duplicated ``userId`` (``to_pylist`` keeps the last one), so
+        reading ``user_id`` would give a different value; the field counts as missing.
+        """
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array([1]), pa.array([2]), pa.array([3])], names=["userId", "userId", "user_id"]
+        )
+        with pytest.raises(ValueError, match=r"missing required columns: \['userId'\]"):
+            ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch)
+
+    def test_duplicated_lookup_after_taken_column_raises(self) -> None:
+        """
+        A duplicated lookup name stops the walk even after an earlier name was taken.
+
+        ``a`` takes ``A``; ``b`` then meets the duplicated ``V``, which ``model_construct``
+        would read. arrowmodel cannot pick a duplicate, so the required ``b`` is reported
+        missing (naming ``V``) rather than silently left out.
+        """
+
+        class TakenThenDuplicated(BaseModel):
+            a: int = Field(alias="A")
+            b: int = Field(alias="A", validation_alias="V")
+
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array([1]), pa.array([2]), pa.array([3])], names=["A", "V", "V"]
+        )
+        with pytest.raises(ValueError, match=r"missing required columns: \['V'\]"):
+            ArrowModelConverter(TakenThenDuplicated).convert(batch)
 
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""

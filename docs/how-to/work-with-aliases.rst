@@ -14,20 +14,35 @@ that do not, and how to configure ``populate_by_name`` for maximum flexibility.
 Alias resolution priority
 -------------------------
 
-arrowmodel looks up each model field's expected Arrow column name in this order:
+Each path reads the columns its Pydantic call would read from the
+``to_pylist()`` row. The validated path (``validate=True``) follows
+``model_validate``, and looks for one column per field:
 
 1. ``validation_alias`` (if set)
 2. ``alias`` (if set and no ``validation_alias``)
 3. Field name (if neither alias is set)
 
-The first match wins. This matches Pydantic's own priority when validating
-input data.
+The fast path (the default) follows ``model_construct``, which is more
+forgiving. It tries every name a field has, in this order, and takes the first
+column that exists:
+
+1. ``alias`` (if set)
+2. ``validation_alias`` (if set)
+3. Field name, whatever the model config
+
+So a field declared as ``Field(alias="userId")`` gets the fast path's value from
+a ``user_id`` column when there is no ``userId`` column, while the validated
+path reports ``userId`` missing. And a field with both an ``alias`` and a
+``validation_alias`` reads the ``alias`` column on the fast path and the
+``validation_alias`` column on the validated path. Give such a field only one of
+the two columns if you switch between paths and want the same values.
 
 Use validation_alias
 --------------------
 
-``validation_alias`` is the strongest alias. When set, arrowmodel looks for an
-Arrow column with that name:
+Set ``validation_alias`` and arrowmodel looks for an Arrow column with that
+name. On the validated path it is the only alias that counts; the fast path
+tries ``alias`` before it when a field has both (see above):
 
 .. code-block:: python
 
@@ -55,7 +70,8 @@ Arrow column with that name:
 Use alias
 ---------
 
-If ``validation_alias`` is not set, arrowmodel falls back to ``alias``:
+Without a ``validation_alias``, arrowmodel looks for the ``alias`` column on
+both paths:
 
 .. code-block:: python
 
@@ -96,10 +112,11 @@ Each field resolves independently:
 Accept both alias and field name with populate_by_name
 ------------------------------------------------------
 
-By default, arrowmodel only looks for the alias (or ``validation_alias``) when
-one is set. If your Arrow data sometimes uses the alias and sometimes uses the
-Python field name, enable ``populate_by_name`` (or ``validate_by_name``) in the
-model config:
+By default, the validated path only looks for the alias (or
+``validation_alias``) when one is set. If your Arrow data sometimes uses the
+alias and sometimes uses the Python field name, enable ``populate_by_name`` (or
+``validate_by_name``) in the model config. The fast path already falls back to
+the field name, so the setting matters for ``validate=True``:
 
 .. code-block:: python
 
@@ -121,9 +138,9 @@ model config:
    records = model_convert(FlexibleRecord, batch_field)
    print(records[0].user_id)  # 3
 
-``validate_by_name=True`` has the same effect. When either is enabled,
-arrowmodel registers both the alias and the field name as valid column lookups.
-If both columns are present, the alias takes priority.
+``validate_by_name=True`` has the same effect. When either is enabled, the
+validated path accepts both the alias and the field name as column names. If
+both columns are present, the alias takes priority on both paths.
 
 With ``validate_by_alias=False`` (and ``validate_by_name=True``), Pydantic's
 validation ignores aliases, so ``validate=True`` reads only the field-name
