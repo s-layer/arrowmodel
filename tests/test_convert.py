@@ -832,6 +832,25 @@ class TestAliasResolution:
         with pytest.raises(ValueError, match=r"missing required columns: \['userId'\]"):
             ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch)
 
+    def test_duplicated_lookup_after_taken_column_raises(self) -> None:
+        """
+        A duplicated lookup name stops the walk even after an earlier name was taken.
+
+        ``a`` takes ``A``; ``b`` then meets the duplicated ``V``, which ``model_construct``
+        would read. arrowmodel cannot pick a duplicate, so the required ``b`` is reported
+        missing (naming ``V``) rather than silently left out.
+        """
+
+        class TakenThenDuplicated(BaseModel):
+            a: int = Field(alias="A")
+            b: int = Field(alias="A", validation_alias="V")
+
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array([1]), pa.array([2]), pa.array([3])], names=["A", "V", "V"]
+        )
+        with pytest.raises(ValueError, match=r"missing required columns: \['V'\]"):
+            ArrowModelConverter(TakenThenDuplicated).convert(batch)
+
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasPath"):

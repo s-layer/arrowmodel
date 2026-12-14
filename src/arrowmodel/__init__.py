@@ -330,6 +330,7 @@ class ArrowModelConverter:
         for field_name, lookups in self._lookups.items():
             field_info = self._model_class.__pydantic_fields__[field_name]
             column: str | None = None
+            report = lookups[0]  # the name to report if the field counts as missing
             taken = False  # an earlier field took one of this field's columns
             for key in lookups:
                 if key in available:
@@ -338,14 +339,15 @@ class ArrowModelConverter:
                 if name_counts[key] > 1:
                     # Pydantic would read this key (to_pylist keeps the last of the
                     # duplicates); falling back to a later name would read the wrong
-                    # column, so the field gets nothing.
+                    # column, so the field gets nothing and counts as missing.
+                    report, taken = key, False
                     break
                 taken = taken or key in index_of
             if column is None:
                 # A field whose column an earlier field took is left out, as
                 # model_construct leaves it out; it is not reported missing.
                 if field_info.is_required() and not taken:
-                    missing.append(lookups[0])
+                    missing.append(report)
                 continue
             col_idx = available[column]
             if not self._validate:
