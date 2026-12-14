@@ -776,6 +776,62 @@ class TestAliasResolution:
         with pytest.raises(ValueError, match=r"missing required columns: \['b'\]\."):
             ArrowModelConverter(BothRequired, validate=True).convert(batch)
 
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_column_taken_by_earlier_required_field(self, validate: bool) -> None:
+        """
+        On the fast path a required field whose only column an earlier field took is left out.
+
+        ``model_construct`` pops ``b`` for ``a``, so ``b`` is not set and no error is raised;
+        validation reads ``b`` for both fields.
+        """
+
+        class BothRequired(BaseModel):
+            a: int = Field(alias="b")
+            b: int
+
+        batch = pa.record_batch({"b": [7]})
+        row = batch.to_pylist()[0]
+        expected = (
+            BothRequired.model_validate(row) if validate else BothRequired.model_construct(**row)
+        )
+        result = ArrowModelConverter(BothRequired, validate=validate).convert(batch)[0]
+        assert result.__dict__ == expected.__dict__ == ({"a": 7, "b": 7} if validate else {"a": 7})
+        assert result.model_fields_set == expected.model_fields_set
+
+    def test_struct_column_read_by_two_fields_validated(self) -> None:
+        """
+        On the validated path a Struct column two fields read takes the model of either.
+
+        ``a`` reads ``b`` as a dict, ``b`` as ``Inner``; the Struct still needs ``Inner`` to
+        be converted, whichever field comes first.
+        """
+
+        class Inner(BaseModel):
+            v: int
+
+        class DictFirst(BaseModel):
+            a: dict[str, Any] = Field(alias="b")
+            b: Inner
+
+        batch = pa.record_batch({"b": pa.array([{"v": 1}])})
+        expected = DictFirst.model_validate(batch.to_pylist()[0])
+        result = ArrowModelConverter(DictFirst, validate=True).convert(batch)[0]
+        assert result.model_dump() == expected.model_dump() == {"a": {"v": 1}, "b": {"v": 1}}
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_duplicated_lookup_column_does_not_fall_back(self, validate: bool) -> None:
+        """
+        A field whose preferred column name is duplicated does not read a later name instead.
+
+        Pydantic would read the duplicated ``userId`` (``to_pylist`` keeps the last one), so
+        reading ``user_id`` would give a different value; the field counts as missing.
+        """
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array([1]), pa.array([2]), pa.array([3])], names=["userId", "userId", "user_id"]
+        )
+        with pytest.raises(ValueError, match=r"missing required columns: \['userId'\]"):
+            ArrowModelConverter(PopulateByNameModel, validate=validate).convert(batch)
+
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasPath"):

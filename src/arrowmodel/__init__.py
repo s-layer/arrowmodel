@@ -263,9 +263,11 @@ class ArrowModelConverter:
     builds instances with ``model_construct`` semantics (no validation);
     ``validate=True`` validates each row with ``model_validate_json``.
 
-    Extra Arrow columns are ignored. A missing required field raises
-    ``ValueError`` at convert() time. ``AliasPath``, ``AliasChoices`` and an
-    ``AliasGenerator`` raise ``NotImplementedError`` here, at construction.
+    Extra Arrow columns are ignored. A required field with none of its
+    columns raises ``ValueError`` at convert() time (on the fast path, one whose
+    column an earlier field took is left out, as ``model_construct`` leaves it).
+    ``AliasPath``, ``AliasChoices`` and an ``AliasGenerator`` raise
+    ``NotImplementedError`` here, at construction.
     """
 
     def __init__(
@@ -296,12 +298,18 @@ class ArrowModelConverter:
 
         Returns ``field_specs``: list of ``(col_index, column_name, nested_model_cls)``
         for Rust, one per column read. Each row is keyed by those column names, as
-        ``to_pylist()`` would key it, and the fast path (``model_construct``) and
-        the validated path (``model_validate_json``) resolve the names to fields
-        the same way. ``nested_model_cls`` is non-None when the reading field's
-        annotation holds a BaseModel subclass (for Struct column conversion).
+        ``to_pylist()`` would key it, and each path's Pydantic call resolves those
+        names to fields as it would for the ``to_pylist()`` row.
+        ``nested_model_cls`` is the first model held by the annotation of a field
+        reading the column (for Struct column conversion), or None.
 
-        Raises ValueError when a required field has none of its columns.
+        A field whose first present lookup name is duplicated in the schema gets
+        nothing: Pydantic would read that name, so falling back to a later one
+        would read the wrong column.
+
+        Raises ValueError when a required field has none of its columns. On the
+        fast path a required field whose column an earlier field took is left
+        out of the instance, as ``model_construct`` leaves it out.
         Extra Arrow columns are silently ignored.
         """
         fields = (
@@ -317,13 +325,26 @@ class ArrowModelConverter:
         available = dict(index_of)
 
         field_specs: list[tuple[int, str, type[BaseModel] | None]] = []
-        read: set[str] = set()
+        spec_of: dict[str, int] = {}  # column name -> its position in field_specs
         missing: list[str] = []
         for field_name, lookups in self._lookups.items():
             field_info = self._model_class.__pydantic_fields__[field_name]
-            column = next((key for key in lookups if key in available), None)
+            column: str | None = None
+            taken = False  # an earlier field took one of this field's columns
+            for key in lookups:
+                if key in available:
+                    column = key
+                    break
+                if name_counts[key] > 1:
+                    # Pydantic would read this key (to_pylist keeps the last of the
+                    # duplicates); falling back to a later name would read the wrong
+                    # column, so the field gets nothing.
+                    break
+                taken = taken or key in index_of
             if column is None:
-                if field_info.is_required() and not any(key in index_of for key in lookups):
+                # A field whose column an earlier field took is left out, as
+                # model_construct leaves it out; it is not reported missing.
+                if field_info.is_required() and not taken:
                     missing.append(lookups[0])
                 continue
             col_idx = available[column]
@@ -342,10 +363,14 @@ class ArrowModelConverter:
                     f"as list[tuple[K, V]] instead; dict output from Map columns is not "
                     f"supported."
                 )
-            if column not in read:
-                read.add(column)
-                # Detect nested BaseModel for Struct columns
-                field_specs.append((col_idx, column, _get_nested_model(field_info.annotation)))
+            # Detect nested BaseModel for Struct columns. On the validated path
+            # several fields may read one column: the first one with a model gives it.
+            nested_model = _get_nested_model(field_info.annotation)
+            if column not in spec_of:
+                spec_of[column] = len(field_specs)
+                field_specs.append((col_idx, column, nested_model))
+            elif field_specs[spec_of[column]][2] is None and nested_model is not None:
+                field_specs[spec_of[column]] = (col_idx, column, nested_model)
 
         if missing:
             missing = list(dict.fromkeys(missing))  # two fields may look for one column

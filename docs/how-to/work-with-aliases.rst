@@ -40,8 +40,9 @@ the two columns if you switch between paths and want the same values.
 Use validation_alias
 --------------------
 
-``validation_alias`` is the strongest alias. When set, arrowmodel looks for an
-Arrow column with that name:
+Set ``validation_alias`` and arrowmodel looks for an Arrow column with that
+name. On the validated path it is the only alias that counts; the fast path
+tries ``alias`` before it when a field has both (see above):
 
 .. code-block:: python
 
@@ -69,7 +70,8 @@ Arrow column with that name:
 Use alias
 ---------
 
-If ``validation_alias`` is not set, arrowmodel falls back to ``alias``:
+Without a ``validation_alias``, arrowmodel looks for the ``alias`` column on
+both paths:
 
 .. code-block:: python
 
