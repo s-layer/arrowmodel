@@ -23,7 +23,7 @@ from pydantic import (
     ValidationError,
 )
 
-from arrowmodel import ArrowModelConverter, _build_field_map, model_convert
+from arrowmodel import ArrowModelConverter, _column_lookups, model_convert
 
 
 class IntModel(BaseModel):
@@ -392,54 +392,101 @@ class OptionalFieldModel(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# _build_field_map and _resolve_columns
+# _column_lookups and _resolve_columns
 # ---------------------------------------------------------------------------
 
 
-class TestBuildFieldMap:
-    """Tests for _build_field_map: alias resolution logic."""
+class TestColumnLookups:
+    """
+    Tests for _column_lookups: the columns each field reads, first choice first.
+
+    ``validate=True`` follows ``model_validate``; ``validate=False`` follows
+    ``model_construct``, which tries the alias, the validation alias, then the field name.
+    """
 
     def test_validation_alias_str_returns_alias_to_field(self) -> None:
-        result = _build_field_map(ValidationAliasModel)
-        assert result == {"userId": "user_id", "displayName": "display_name"}
+        assert _column_lookups(ValidationAliasModel, validate=True) == {
+            "user_id": ["userId"],
+            "display_name": ["displayName"],
+        }
+        assert _column_lookups(ValidationAliasModel, validate=False) == {
+            "user_id": ["userId", "user_id"],
+            "display_name": ["displayName", "display_name"],
+        }
 
     def test_alias_fallback_returns_alias_to_field(self) -> None:
-        result = _build_field_map(AliasModel)
-        assert result == {"userId": "user_id", "displayName": "display_name"}
+        assert _column_lookups(AliasModel, validate=True) == {
+            "user_id": ["userId"],
+            "display_name": ["displayName"],
+        }
+        assert _column_lookups(AliasModel, validate=False) == {
+            "user_id": ["userId", "user_id"],
+            "display_name": ["displayName", "display_name"],
+        }
 
-    def test_no_alias_returns_field_name_to_field_name(self) -> None:
-        result = _build_field_map(MixedModel)
-        assert result == {"id": "id", "name": "name", "score": "score", "active": "active"}
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_no_alias_returns_field_name_to_field_name(self, validate: bool) -> None:
+        assert _column_lookups(MixedModel, validate=validate) == {
+            "id": ["id"],
+            "name": ["name"],
+            "score": ["score"],
+            "active": ["active"],
+        }
 
-    def test_alias_path_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_path_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasPath"):
-            _build_field_map(AliasPathModel)
+            _column_lookups(AliasPathModel, validate=validate)
 
-    def test_alias_choices_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_choices_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasChoices"):
-            _build_field_map(AliasChoicesModel)
+            _column_lookups(AliasChoicesModel, validate=validate)
 
-    def test_alias_generator_raises_not_implemented(self) -> None:
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_alias_generator_raises_not_implemented(self, validate: bool) -> None:
         with pytest.raises(NotImplementedError, match="AliasGenerator"):
-            _build_field_map(AliasGeneratorModel)
+            _column_lookups(AliasGeneratorModel, validate=validate)
 
-    def test_populate_by_name_adds_both_entries(self) -> None:
-        result = _build_field_map(PopulateByNameModel)
-        assert "userId" in result
-        assert "user_id" in result
-        assert result["userId"] == "user_id"
-        assert result["user_id"] == "user_id"
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_populate_by_name_adds_both_entries(self, validate: bool) -> None:
+        assert _column_lookups(PopulateByNameModel, validate=validate) == {
+            "user_id": ["userId", "user_id"]
+        }
 
-    def test_validate_by_name_adds_both_entries(self) -> None:
-        result = _build_field_map(ValidateByNameModel)
-        assert "userId" in result
-        assert "user_id" in result
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_validate_by_name_adds_both_entries(self, validate: bool) -> None:
+        assert _column_lookups(ValidateByNameModel, validate=validate) == {
+            "user_id": ["userId", "user_id"]
+        }
 
-    def test_populate_by_name_does_not_overwrite_alias(self) -> None:
-        """Alias entry should win over field_name entry when they collide."""
-        result = _build_field_map(PopulateByNameModel)
-        # "userId" -> "user_id" is the alias mapping, it must remain
-        assert result["userId"] == "user_id"
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_populate_by_name_does_not_overwrite_alias(self, validate: bool) -> None:
+        """The alias comes before the field name, so it wins when both columns exist."""
+        assert _column_lookups(PopulateByNameModel, validate=validate)["user_id"][0] == "userId"
+
+    def test_validate_by_alias_false(self) -> None:
+        """Validation ignores the alias under this config; model_construct does not."""
+        assert _column_lookups(NameOnlyModel, validate=True) == {"user_id": ["user_id"]}
+        assert _column_lookups(NameOnlyModel, validate=False) == {"user_id": ["userId", "user_id"]}
+
+    def test_alias_and_validation_alias(self) -> None:
+        """Validation reads only the validation alias; model_construct tries all three."""
+        assert _column_lookups(AliasAndValidationAliasModel, validate=True) == {"x": ["V"]}
+        assert _column_lookups(AliasAndValidationAliasModel, validate=False) == {
+            "x": ["A", "V", "x"]
+        }
+        assert _column_lookups(AliasAndValidationAliasByNameModel, validate=True) == {
+            "x": ["V", "x"]
+        }
+
+    def test_alias_equal_to_field_name_listed_once(self) -> None:
+        class Same(BaseModel):
+            model_config = ConfigDict(validate_by_name=True)
+            x: int = Field(alias="x")
+
+        assert _column_lookups(Same, validate=True) == {"x": ["x"]}
+        assert _column_lookups(Same, validate=False) == {"x": ["x"]}
 
 
 class TestResolveColumns:

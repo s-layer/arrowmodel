@@ -52,7 +52,7 @@ __all__ = [
     "ArrowStreamExportable",
     "model_convert",
     "model_iter",
-    "_build_field_map",
+    "_column_lookups",
     "_construct_plan",
     "_get_nested_model",
     "_struct_child_models",
@@ -211,51 +211,46 @@ def _construct_plan(model_class: type[BaseModel], keys: list[str]) -> _Construct
     return slots, extra_allow, post_init
 
 
-def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
+def _column_lookups(model_class: type[BaseModel], *, validate: bool) -> dict[str, list[str]]:
     """
-    Build ``{arrow_column_name: pydantic_field_name}`` mapping.
+    Map each model field to the Arrow column names it reads, first choice first.
 
-    Resolution priority: validation_alias > alias > field_name.
-    Raises NotImplementedError for AliasPath, AliasChoices, and an
-    AliasGenerator on the model config.
-    When populate_by_name or validate_by_name is enabled, both alias and
-    field name are accepted for column lookup.
+    The fast path (``validate=False``) reads what ``model_construct`` reads from a
+    ``to_pylist()`` row: the alias, then the validation alias, then the field name,
+    whatever the model config (see :func:`_key_candidates`).
+
+    The validated path reads what ``model_validate`` reads: the validation alias, or
+    the alias when there is no validation alias, or the field name when the field
+    has neither. ``validate_by_name`` (or ``populate_by_name``) adds the field name
+    after the alias; ``validate_by_alias=False`` leaves the field name alone.
+
+    Raises NotImplementedError for an ``AliasPath`` or ``AliasChoices`` validation
+    alias, and for an ``AliasGenerator`` on the model config.
     """
     config = model_class.model_config
-
-    alias_gen = config.get("alias_generator")
-    if alias_gen is not None:
+    if config.get("alias_generator") is not None:
         raise NotImplementedError(
             f"AliasGenerator on {model_class.__name__} is not supported. "
             "Use explicit per-field aliases instead."
         )
+    by_alias = config.get("validate_by_alias", True)
+    by_name = config.get("validate_by_name", False) or config.get("populate_by_name", False)
 
-    field_map: dict[str, str] = {}
-
-    for field_name, field_info in model_class.model_fields.items():
-        va = field_info.validation_alias
-        if va is not None:
-            if isinstance(va, (AliasPath, AliasChoices)):
-                raise NotImplementedError(
-                    f"Field {field_name!r} uses {type(va).__name__} as "
-                    "validation_alias, which is not supported."
-                )
-            lookup_name = va  # str
-        elif field_info.alias is not None:
-            lookup_name = field_info.alias
+    lookups: dict[str, list[str]] = {}
+    for name, field in model_class.__pydantic_fields__.items():
+        va = field.validation_alias
+        if isinstance(va, (AliasPath, AliasChoices)):
+            raise NotImplementedError(
+                f"Field {name!r} uses {type(va).__name__} as "
+                "validation_alias, which is not supported."
+            )
+        if not validate:
+            names = [key for key in _key_candidates(name, field) if isinstance(key, str)]
         else:
-            lookup_name = field_name
-
-        field_map[lookup_name] = field_name
-
-    accept_by_name = config.get("validate_by_name", False) or config.get("populate_by_name", False)
-    if accept_by_name:
-        for field_name in model_class.model_fields:
-            # Only add if not already present (alias takes priority)
-            if field_name not in field_map:
-                field_map[field_name] = field_name
-
-    return field_map
+            alias = (va if va is not None else field.alias) if by_alias else None
+            names = [name] if alias is None else [alias, name] if by_name else [alias]
+        lookups[name] = list(dict.fromkeys(names))  # an alias may equal the field name
+    return lookups
 
 
 class ArrowModelConverter:
@@ -263,7 +258,7 @@ class ArrowModelConverter:
     Convert Arrow record-batch data to Pydantic model instances.
 
     Cross-references Arrow schema against Pydantic model fields at
-    construction time (alias-aware field map built once) and at convert()
+    construction time (alias-aware column lookups built once) and at convert()
     time (column indices resolved per-batch schema).  The default fast path
     builds instances with ``model_construct`` semantics (no validation);
     ``validate=True`` validates each row with ``model_validate_json``.
@@ -281,39 +276,33 @@ class ArrowModelConverter:
     ) -> None:
         self._model_class = model_class
         self._validate = validate
-        self._field_map: dict[str, str] = _build_field_map(model_class)
-        if validate and model_class.model_config.get("validate_by_alias") is False:
-            # model_validate ignores every alias under this config, so feed the
-            # validated path the field-name columns only. The fast path keeps the
-            # alias-first map: model_construct reads aliases whatever the config.
-            self._field_map = {name: name for name in model_class.model_fields}
+        self._lookups: dict[str, list[str]] = _column_lookups(model_class, validate=validate)
 
     def _resolve_columns(
         self, schema: _ArrowSchemaExportable | Sequence[tuple[str, bool]]
     ) -> list[tuple[int, str, type[BaseModel] | None]]:
         """
-        Resolve Arrow column indices from schema using the field map.
+        Pick the Arrow columns the conversion reads, as the Pydantic call it stands for would.
 
         ``schema`` is any object exporting ``__arrow_c_schema__`` (e.g. a
         pyarrow ``Schema``), or the ``(name, is_map)`` pairs of its columns.
         Column names that occur more than once are treated as absent, as
         pyarrow's ``Schema.get_field_index`` does.
 
+        Each field reads the first of its lookup names (see :func:`_column_lookups`)
+        that names a column. On the fast path a column feeds only the first field
+        that reads it, as ``model_construct`` pops each keyword it uses; on the
+        validated path several fields may read one column, as in validation.
+
         Returns ``field_specs``: list of ``(col_index, column_name, nested_model_cls)``
-        for Rust. Each row is keyed by the matched column names, as
+        for Rust, one per column read. Each row is keyed by those column names, as
         ``to_pylist()`` would key it, and the fast path (``model_construct``) and
-        the validated path (``model_validate_json``) both resolve those names to
-        fields by alias, as Pydantic does. ``nested_model_cls`` is non-None when
-        the Pydantic field's annotation is a BaseModel subclass (for Struct
-        column conversion).
+        the validated path (``model_validate_json``) resolve the names to fields
+        the same way. ``nested_model_cls`` is non-None when the reading field's
+        annotation holds a BaseModel subclass (for Struct column conversion).
 
-        Raises ValueError for missing required columns.
+        Raises ValueError when a required field has none of its columns.
         Extra Arrow columns are silently ignored.
-
-        When populate_by_name / validate_by_name is enabled, the field_map
-        may contain multiple lookup names mapping to the same Pydantic field.
-        A field is considered resolved if ANY of its lookup names match an
-        Arrow column.
         """
         fields = (
             list(schema)
@@ -323,19 +312,23 @@ class ArrowModelConverter:
         names = [name for name, _ in fields]
         name_counts = Counter(names)
         index_of = {name: i for i, name in enumerate(names) if name_counts[name] == 1}
+        # model_construct pops each keyword it uses; validation reads a key for every
+        # field that names it.
+        available = dict(index_of)
 
         field_specs: list[tuple[int, str, type[BaseModel] | None]] = []
-        # Track which Pydantic fields have been resolved (handles multiple
-        # lookup names mapping to the same field, e.g. populate_by_name)
-        resolved_fields: set[str] = set()
-
-        for lookup_name, field_name in self._field_map.items():
-            if field_name in resolved_fields:
+        read: set[str] = set()
+        missing: list[str] = []
+        for field_name, lookups in self._lookups.items():
+            field_info = self._model_class.__pydantic_fields__[field_name]
+            column = next((key for key in lookups if key in available), None)
+            if column is None:
+                if field_info.is_required() and not any(key in index_of for key in lookups):
+                    missing.append(lookups[0])
                 continue
-            col_idx = index_of.get(lookup_name)
-            if col_idx is None:
-                continue
-            field_info = self._model_class.model_fields[field_name]
+            col_idx = available[column]
+            if not self._validate:
+                del available[column]
             # Guard: a dict/Mapping field cannot be fed from a Map column, which
             # is materialised as list[tuple[K, V]] (dict output is unsupported --
             # Map keys may be non-string or duplicated). Raise here rather than
@@ -344,23 +337,15 @@ class ArrowModelConverter:
             if _is_mapping_annotation(field_info.annotation) and fields[col_idx][1]:
                 raise TypeError(
                     f"Field {field_name!r} is annotated as a mapping (dict/Mapping), "
-                    f"but the Arrow column {lookup_name!r} is a Map, which arrowmodel "
+                    f"but the Arrow column {column!r} is a Map, which arrowmodel "
                     f"materialises as a list of (key, value) pairs. Annotate the field "
                     f"as list[tuple[K, V]] instead; dict output from Map columns is not "
                     f"supported."
                 )
-            # Detect nested BaseModel for Struct columns
-            nested_model = _get_nested_model(field_info.annotation)
-            field_specs.append((col_idx, lookup_name, nested_model))
-            resolved_fields.add(field_name)
-
-        # Check for missing required fields
-        missing: list[str] = []
-        for field_name, field_info in self._model_class.model_fields.items():
-            if field_name not in resolved_fields and field_info.is_required():
-                # Find the lookup name(s) for this field for the error message
-                lookup_names = [ln for ln, fn in self._field_map.items() if fn == field_name]
-                missing.extend(lookup_names[:1])  # report primary lookup name
+            if column not in read:
+                read.add(column)
+                # Detect nested BaseModel for Struct columns
+                field_specs.append((col_idx, column, _get_nested_model(field_info.annotation)))
 
         if missing:
             raise ValueError(
