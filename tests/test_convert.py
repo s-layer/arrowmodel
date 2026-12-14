@@ -753,6 +753,29 @@ class TestAliasResolution:
         )
         assert results[0].model_fields_set == expected.model_fields_set
 
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_missing_column_read_by_two_fields_raises(self, validate: bool) -> None:
+        """
+        A required field whose alias is another field's name still counts as missing.
+
+        The old ``{column: field}`` map kept only one field per column name, so the
+        required ``a`` (alias ``b``) went unchecked and no ``ValueError`` was raised.
+        """
+        batch = pa.record_batch({"z": [1]})
+        with pytest.raises(ValueError, match=r"missing required columns: \['b'\]\."):
+            ArrowModelConverter(SharedColumnModel, validate=validate).convert(batch)
+
+    def test_missing_column_named_once_for_two_fields(self) -> None:
+        """Two required fields looking for one absent column name it once in the error."""
+
+        class BothRequired(BaseModel):
+            a: int = Field(alias="b")
+            b: int
+
+        batch = pa.record_batch({"z": [1]})
+        with pytest.raises(ValueError, match=r"missing required columns: \['b'\]\."):
+            ArrowModelConverter(BothRequired, validate=True).convert(batch)
+
     def test_alias_path_raises(self) -> None:
         """AliasPath raises NotImplementedError at init."""
         with pytest.raises(NotImplementedError, match="AliasPath"):

@@ -348,6 +348,7 @@ class ArrowModelConverter:
                 field_specs.append((col_idx, column, _get_nested_model(field_info.annotation)))
 
         if missing:
+            missing = list(dict.fromkeys(missing))  # two fields may look for one column
             raise ValueError(
                 f"Arrow schema is missing required columns: {missing}. Available columns: {names}"
             )
