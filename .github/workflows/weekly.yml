@@ -22,8 +22,12 @@ jobs:
       HAS_APP: ${{ secrets.BOT_APP_PRIVATE_KEY != '' }}
 
     steps:
+      # ci.yml runs on push only, and a push made with GITHUB_TOKEN starts no
+      # workflows: the failure branch is pushed with the app token instead
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.4.2
@@ -95,10 +99,11 @@ jobs:
             fi
             exit 0
           fi
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin "$BRANCH"
           NOTE=""
           if [ -z "$APP_TOKEN" ]; then
-            NOTE="This PR was opened without the bot app token, so adding the label started nothing: remove and re-add the \`claude-fix\` label to start the fixer."
+            NOTE="This PR was opened without the bot app token, so neither CI nor the fixer started: remove and re-add the \`claude-fix\` label to start the fixer, and push to the branch to start CI."
           fi
           gh pr create \
             --base main \
