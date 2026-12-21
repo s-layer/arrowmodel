@@ -1308,7 +1308,9 @@ class TestDictionaryType:
         values = cast("pa.Array[Any]", pa.array(["x", "y", None]).dictionary_encode())
         tags = cast(
             "pa.Array[Any]",
-            pa.MapArray.from_arrays(pa.array([0, 2, 3]), pa.array(["a", "b", "c"]), values),
+            pa.MapArray.from_arrays(
+                pa.array([0, 2, 3], pa.int32()), pa.array(["a", "b", "c"]), values
+            ),
         )
         results = ArrowModelConverter(Row, validate=validate).convert(
             pa.record_batch({"tags": tags})
