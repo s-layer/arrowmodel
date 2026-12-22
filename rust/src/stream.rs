@@ -1,11 +1,10 @@
 use std::sync::Mutex;
 
-use arrow_array::{Array, RecordBatch, StructArray};
+use arrow_array::{Array, ArrayIterator, ArrayReader, RecordBatch, StructArray};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use pyo3_arrow::ffi::{ArrayIterator, ArrayReader};
 use pyo3_arrow::{PyArray, PyArrayReader, PySchema};
 
 use crate::{convert_batch, FieldSpec};
