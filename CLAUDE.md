@@ -29,9 +29,9 @@ A Python library with a Rust core (via PyO3/maturin) that converts Apache Arrow 
 ### Rust Core Dependencies
 | Technology | Version | Purpose | Why | Confidence |
 |------------|---------|---------|-----|------------|
-| pyo3 | 0.28 | Rust-Python FFI bindings | Latest stable (0.28.2). Supports Python 3.11-3.14 including free-threaded 3.14t. MSRV Rust 1.83. Required features: `extension-module`, `chrono`. | HIGH |
-| pyo3-arrow | 0.17 | Arrow C Data Interface for PyO3 | The purpose-built crate for this project's core need. Provides `PyRecordBatch`, `PyTable` etc. that accept any Arrow-PyCapsule-compatible input (pyarrow, polars, nanoarrow) via zero-copy FFI. Depends on pyo3 0.28 + arrow 58. | HIGH |
-| arrow (arrow-rs) | 58 | Arrow in-memory format | Required by pyo3-arrow 0.17. Use individual sub-crates (`arrow-array`, `arrow-schema`, `arrow-data`, `arrow-buffer`, `arrow-cast`, `arrow-select`) to minimize compile times. v58.0.0 released Feb 2026. | HIGH |
+| pyo3 | 0.30 | Rust-Python FFI bindings | Latest stable (0.30.1). Supports Python 3.11-3.15 including free-threaded 3.14t. MSRV Rust 1.85. Required features: `extension-module`, `chrono`. | HIGH |
+| pyo3-arrow | 0.21 | Arrow C Data Interface for PyO3 | The purpose-built crate for this project's core need. Provides `PyRecordBatch`, `PyTable` etc. that accept any Arrow-PyCapsule-compatible input (pyarrow, polars, nanoarrow) via zero-copy FFI. Depends on pyo3 0.30 + arrow 60. | HIGH |
+| arrow (arrow-rs) | 60 | Arrow in-memory format | Required by pyo3-arrow 0.21. Use individual sub-crates (`arrow-array`, `arrow-schema`, `arrow-data`, `arrow-buffer`, `arrow-cast`, `arrow-select`) to minimize compile times. MSRV Rust 1.88. | HIGH |
 | serde | 1 | Serialization framework | Required by serde_json. Derive macros for any Rust structs that need serialization. | HIGH |
 | serde_json | 1 | JSON serialization | For the validated path: serialize Arrow rows to JSON bytes, then pass to Pydantic's `model_validate_json`. v1.0.149 is latest. | HIGH |
 | chrono | 0.4 | Date/time types | Arrow date/timestamp types convert to chrono types. pyo3 has a `chrono` feature for automatic Python datetime conversion. v0.4.43 is latest. | HIGH |
@@ -57,7 +57,8 @@ A Python library with a Rust core (via PyO3/maturin) that converts Apache Arrow 
 ## Key Version Compatibility Matrix
 | pyo3-arrow | pyo3 | arrow-rs | Status |
 |------------|------|----------|--------|
-| 0.17 | 0.28 | 58 | **Current recommended** |
+| 0.21 | 0.30 | 60 | **Current recommended** |
+| 0.17 | 0.28 | 58 | Outdated, skip |
 | 0.16 | 0.23 | 54 | Outdated, skip |
 ## Alternatives Considered
 ### Arrow FFI Approach: pyo3-arrow vs arrow-pyarrow
@@ -117,10 +118,10 @@ A Python library with a Rust core (via PyO3/maturin) that converts Apache Arrow 
 ## Minimum Rust Version
 ## Python Version Support
 ## Sources
-- PyO3 releases: https://github.com/pyo3/pyo3/releases (latest: 0.28.2, Feb 2025) -- HIGH confidence
-- pyo3-arrow Cargo.toml: https://github.com/kylebarron/arro3/blob/main/pyo3-arrow/Cargo.toml (v0.17, pyo3 0.28, arrow 58) -- HIGH confidence
+- PyO3 releases: https://github.com/pyo3/pyo3/releases (latest: 0.30.1, Oct 2026) -- HIGH confidence
+- pyo3-arrow Cargo.toml: https://github.com/kylebarron/arro3/blob/main/pyo3-arrow/Cargo.toml (v0.21, pyo3 0.30, arrow 60) -- HIGH confidence
 - pyo3-arrow docs: https://docs.rs/pyo3-arrow/latest/pyo3_arrow/ -- HIGH confidence
-- arrow-rs releases: https://github.com/apache/arrow-rs/releases (latest: 58.0.0, Feb 2026) -- HIGH confidence
+- arrow-rs releases: https://github.com/apache/arrow-rs/releases (latest: 60.2.0) -- HIGH confidence
 - maturin releases: https://github.com/pyo3/maturin/releases (latest: 1.12.6, Mar 2026) -- HIGH confidence
 - Pydantic docs (model_construct): https://docs.pydantic.dev/latest/api/base_model/ -- HIGH confidence
 - Pydantic docs (aliases): https://docs.pydantic.dev/latest/concepts/alias/ -- HIGH confidence
