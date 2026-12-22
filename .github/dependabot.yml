@@ -19,6 +19,14 @@ updates:
       python-uv:
         patterns:
           - "*"
+    ignore:
+      # Sphinx 9.1 needs Python 3.12 and 9.2 needs 3.13, but this repo supports 3.11.
+      # Dependabot runs on the Python in .python-version (3.14) and picks one Sphinx
+      # version for every supported Python, so those releases never resolve and turn
+      # the run red. When requires-python moves to 3.12, change this to ">=9.2"; at
+      # 3.13, delete it.
+      - dependency-name: "sphinx"
+        versions: [">=9.1"]
 
   # The Rust core. There is no Cargo.lock, so builds already take the newest
   # versions inside the declared ranges; Dependabot only proposes releases
