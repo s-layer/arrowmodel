@@ -31,8 +31,8 @@ uv run pytest         # The tests, which no prek hook runs
 Or run individually:
 
 ```bash
-# Type checking (strict mode)
-uv run basedpyright
+# Type checking
+uv run ty check
 
 # Linting
 uv run ruff check
@@ -53,7 +53,7 @@ uv run pytest --cov=src/arrowmodel --cov-report=term
 
 ### Quality Gate Details
 
-- **basedpyright**: Strict type checking mode enabled. Tests may access private members (_private).
+- **ty**: Type checking, with extra rules on and warnings treated as errors. ruff's `ANN` rules cover the unannotated parameters ty doesn't report.
 - **ruff check**: Linting rules (E, F, W, I, UP, B, SIM, TCH, D)
 - **ruff format**: Code formatting with 100-char line length
 - **pytest**: Test suite with coverage tracking
@@ -215,10 +215,10 @@ When hooks are installed (`prek install`), they run automatically before each co
 
 ### Type checking in IDE
 
-If your IDE shows type errors but `basedpyright` passes:
+If your IDE shows type errors but `ty check` passes:
 
 1. Ensure your IDE uses Python 3.11+
-2. Check that your IDE is using basedpyright, not mypy or pylance
+2. Check that your IDE is using the ty language server, not mypy or pylance
 3. Verify venv is activated properly
 
 ### Slow builds
@@ -233,6 +233,6 @@ uv cache prune
 
 Refer to official documentation:
 - [uv](https://docs.astral.sh/uv/)
-- [basedpyright](https://github.com/detachhead/basedpyright)
+- [ty](https://docs.astral.sh/ty/)
 - [ruff](https://docs.astral.sh/ruff/)
 - [pytest](https://docs.pytest.org/)

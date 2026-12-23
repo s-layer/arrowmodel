@@ -92,6 +92,7 @@ from_arrow(model_cls, data)            [no Rust changes needed]
 from pydantic import AliasChoices, AliasPath
 from pydantic.fields import FieldInfo
 
+
 def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
     """Build {arrow_column_name: pydantic_field_name} mapping.
 
@@ -130,10 +131,7 @@ def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
         field_map[lookup_name] = field_name
 
     # ALIAS-02: populate_by_name / validate_by_name support
-    accept_by_name = (
-        config.get("validate_by_name", False)
-        or config.get("populate_by_name", False)
-    )
+    accept_by_name = config.get("validate_by_name", False) or config.get("populate_by_name", False)
     if accept_by_name:
         for field_name in model_class.model_fields:
             # Only add if not already present (alias takes priority)
@@ -150,9 +148,7 @@ def _build_field_map(model_class: type[BaseModel]) -> dict[str, str]:
 **Example:**
 
 ```python
-def _resolve_columns(
-    self, schema: pa.Schema
-) -> tuple[list[int], list[str]]:
+def _resolve_columns(self, schema: pa.Schema) -> tuple[list[int], list[str]]:
     """Resolve Arrow column indices from schema using the field map.
 
     Returns (col_indices, field_names) for Rust.

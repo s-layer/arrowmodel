@@ -48,7 +48,7 @@ A Python library with a Rust core (via PyO3/maturin) that converts Apache Arrow 
 | pytest-benchmark | >=5.0 | Performance benchmarks | MEDIUM |
 | pyarrow | >=14.0 | Test fixture data creation | HIGH |
 | maturin-import-hook | >=0.1 | Auto-rebuild during dev | MEDIUM |
-| basedpyright | >=1.38 | Type checking (already in project) | HIGH |
+| ty | >=1.5 | Type checking (with ruff's `ANN` rules) | HIGH |
 | ruff | >=0.15 | Linting/formatting (already in project) | HIGH |
 ### Dev Dependencies (Rust)
 | Technology | Version | Purpose | Confidence |

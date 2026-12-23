@@ -64,7 +64,9 @@ def _reinterpret_column(batch: pa.RecordBatch, col_name: str, new_format: bytes)
         if child.name == col_name_bytes:
             child.format = new_format
             break
-    return pa.RecordBatch._import_from_c(ctypes.addressof(c_arr), ctypes.addressof(c_sch))  # type: ignore[arg-type]
+    schema_ptr = ctypes.addressof(c_sch)
+    # ty: ignore[invalid-argument-type] -- the stubs know only a Schema here, not a pointer
+    return pa.RecordBatch._import_from_c(ctypes.addressof(c_arr), schema_ptr)
 
 
 @pytest.fixture
@@ -575,7 +577,7 @@ def ree_batch() -> pa.RecordBatch:
     """RunEndEncoded string column with 3 runs."""
     values = pa.array(["aaa", "bbb", "ccc"])
     run_ends = pa.array([2, 4, 5], type=pa.int32())
-    ree_arr: pa.RunEndEncodedArray = pa.RunEndEncodedArray.from_arrays(run_ends, values)  # type: ignore[type-arg]
+    ree_arr = pa.RunEndEncodedArray.from_arrays(run_ends, values)
     return pa.record_batch({"name": ree_arr})
 
 

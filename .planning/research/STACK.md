@@ -216,7 +216,9 @@ for field_name, field_info in Model.model_fields.items():
 
     # Also check populate_by_name / validate_by_name
     config = Model.model_config
-    accept_field_name_too = config.get('populate_by_name', False) or config.get('validate_by_name', False)
+    accept_field_name_too = config.get("populate_by_name", False) or config.get(
+        "validate_by_name", False
+    )
 ```
 
 This introspection happens once at `ArrowModelConverter.__init__` (Python), producing a mapping that the Rust hot loop uses.

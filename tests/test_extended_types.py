@@ -306,7 +306,7 @@ class TestOutOfRangeTemporal:
         array, annotation = _OUT_OF_RANGE[case]
 
         class Model(BaseModel):
-            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+            value: annotation | None  # ty: ignore[invalid-type-form] -- pydantic reads it at run time
 
         batch = pa.record_batch({"value": array})
         with pytest.raises(ValueError, match="out of range"):
@@ -335,7 +335,7 @@ class TestPastPythonRangeTemporal:
         array, annotation = _PAST_PYTHON_RANGE[case]
 
         class Model(BaseModel):
-            value: annotation | None  # pyright: ignore[reportInvalidTypeForm]
+            value: annotation | None  # ty: ignore[invalid-type-form] -- pydantic reads it at run time
 
         batch = pa.record_batch({"value": array})
         # The validated path raises Pydantic's ValidationError, a ValueError.

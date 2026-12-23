@@ -111,9 +111,7 @@ class ArrowModelConverter:
                 raise ValueError(f"Arrow schema missing field: {field_name!r}")
             col_indices.append(col_idx)
             field_names.append(field_name)
-        return _core.convert_record_batch(
-            data, self._model_class, col_indices, field_names
-        )
+        return _core.convert_record_batch(data, self._model_class, col_indices, field_names)
 ```
 
 ### Pattern 2: Column-Oriented Downcast-Once in Rust
@@ -448,19 +446,24 @@ import pyarrow as pa
 from pydantic import BaseModel
 from arrowdantic import ArrowModelConverter
 
+
 class SimpleModel(BaseModel):
     id: int
     name: str
     score: float
     active: bool
 
+
 def make_batch(n: int) -> pa.RecordBatch:
-    return pa.record_batch({
-        "id": list(range(n)),
-        "name": [f"item_{i}" for i in range(n)],
-        "score": [float(i) * 0.1 for i in range(n)],
-        "active": [i % 2 == 0 for i in range(n)],
-    })
+    return pa.record_batch(
+        {
+            "id": list(range(n)),
+            "name": [f"item_{i}" for i in range(n)],
+            "score": [float(i) * 0.1 for i in range(n)],
+            "active": [i % 2 == 0 for i in range(n)],
+        }
+    )
+
 
 def test_arrowdantic_vs_pylist(benchmark):
     batch = make_batch(100_000)
@@ -469,10 +472,13 @@ def test_arrowdantic_vs_pylist(benchmark):
     assert len(result) == 100_000
     assert isinstance(result[0], SimpleModel)
 
+
 def test_baseline_to_pylist(benchmark):
     batch = make_batch(100_000)
+
     def baseline():
         return [SimpleModel.model_construct(**row) for row in batch.to_pylist()]
+
     result = benchmark(baseline)
     assert len(result) == 100_000
 ```

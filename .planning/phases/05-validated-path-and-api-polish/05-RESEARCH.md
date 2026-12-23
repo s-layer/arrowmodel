@@ -165,6 +165,7 @@ fn convert_record_batch_validated(
 # Source: Python generator protocol
 from collections.abc import Iterator
 
+
 class ArrowModelConverter:
     def iter(self, data: pa.RecordBatch | pa.Table) -> Iterator[BaseModel]:
         """Lazily yield model instances one at a time (API-04)."""
@@ -194,6 +195,7 @@ class ArrowModelConverter:
 ```python
 # Source: PyO3 typing hints guide, PEP 561
 from typing import Any
+
 
 def record_batch_info(batch: Any) -> tuple[int, int]: ...
 def convert_record_batch(
@@ -350,6 +352,7 @@ results.push(instance.unbind());
 from collections.abc import Iterator
 from pydantic import BaseModel
 
+
 class ArrowModelConverter:
     def iter(self, data: pa.RecordBatch | pa.Table) -> Iterator[BaseModel]:
         """Lazily yield model instances without materializing full list."""
@@ -366,9 +369,7 @@ class ArrowModelConverter:
                     batch, self._model_class, field_specs
                 )
             else:
-                results = _core.convert_record_batch(
-                    batch, self._model_class, field_specs
-                )
+                results = _core.convert_record_batch(batch, self._model_class, field_specs)
             yield from results
 ```
 
@@ -376,6 +377,7 @@ class ArrowModelConverter:
 ```python
 # Source: PyO3 typing hints guide, PEP 561
 from typing import Any
+
 
 def record_batch_info(batch: Any, /) -> tuple[int, int]: ...
 def convert_record_batch(
