@@ -54,7 +54,7 @@ uv run pytest --cov=src/arrowmodel --cov-report=term
 ### Quality Gate Details
 
 - **ty**: Type checking, with extra rules on and warnings treated as errors. ruff's `ANN` rules cover the unannotated parameters ty doesn't report.
-- **ruff check**: Linting rules (E, F, W, I, UP, B, SIM, TCH, D)
+- **ruff check**: Linting rules (E, F, W, I, UP, B, SIM, TCH, D, ANN)
 - **ruff format**: Code formatting with 100-char line length
 - **pytest**: Test suite with coverage tracking
 
