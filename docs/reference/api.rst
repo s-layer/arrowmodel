@@ -136,7 +136,7 @@ ArrowModel.iter
        data: ArrowData,
        *,
        validate: bool = False,
-   ) -> Iterator[Self]: ...
+   ) -> Generator[Self, None, None]: ...
 
 Lazily yield individual model instances from Arrow data.
 
@@ -199,12 +199,16 @@ ArrowModelConverter
 
 .. code-block:: python
 
-   class ArrowModelConverter: ...
+   class ArrowModelConverter(Generic[M]): ...
 
 Stateful converter that maps Arrow data to Pydantic model instances. The
 alias-aware field mapping is compiled once at construction time and reused
 across all subsequent :py:meth:`~arrowmodel.ArrowModelConverter.convert` and
 :py:meth:`~arrowmodel.ArrowModelConverter.iter` calls.
+
+``M`` is the model class you pass in (a ``TypeVar`` bound to ``BaseModel``), so a
+type checker sees ``ArrowModelConverter(Order).convert(batch)`` as ``list[Order]``.
+``model_convert`` and ``model_iter`` are typed the same way.
 
 Use ``ArrowModelConverter`` directly when you cannot change the model's base
 class, or when you need separate converters with different ``validate``
@@ -217,7 +221,7 @@ ArrowModelConverter.__init__
 
    def __init__(
        self,
-       model_class: type[BaseModel],
+       model_class: type[M],
        *,
        validate: bool = False,
    ) -> None: ...
@@ -234,7 +238,7 @@ Create a converter for the given Pydantic model class.
      - Type
      - Description
    * - ``model_class``
-     - ``type[BaseModel]``
+     - ``type[M]``
      - The Pydantic v2 model class to convert Arrow data into.
    * - ``validate``
      - ``bool`` (keyword-only, default ``False``)
@@ -271,7 +275,7 @@ ArrowModelConverter.convert
 
 .. code-block:: python
 
-   def convert(self, data: ArrowData) -> list[BaseModel]: ...
+   def convert(self, data: ArrowData) -> list[M]: ...
 
 Convert Arrow data to a list of Pydantic model instances.
 
@@ -292,7 +296,7 @@ Convert Arrow data to a list of Pydantic model instances.
        cross-referenced against the model's field mapping on each call (column indices may differ
        between batches with the same logical schema).
 
-**Returns:** ``list[BaseModel]`` -- a list of model instances. Returns an empty
+**Returns:** ``list[M]`` -- a list of model instances. Returns an empty
 list for empty input.
 
 **Raises:**
@@ -348,7 +352,7 @@ ArrowModelConverter.iter
 
 .. code-block:: python
 
-   def iter(self, data: ArrowData) -> Iterator[BaseModel]: ...
+   def iter(self, data: ArrowData) -> Generator[M, None, None]: ...
 
 Lazily yield individual model instances from Arrow data.
 
@@ -372,7 +376,7 @@ iterating over :py:meth:`~arrowmodel.ArrowModelConverter.convert` results.
        batches (a ``RecordBatchReader``, a Polars ``DataFrame``, a nanoarrow
        array stream). A ``RecordBatchReader`` is consumed.
 
-**Yields:** ``BaseModel`` -- model instances one at a time.
+**Yields:** ``M`` -- model instances one at a time.
 
 **Raises:**
 
@@ -404,11 +408,11 @@ model_convert
 .. code-block:: python
 
    def model_convert(
-       model_class: type[BaseModel],
+       model_class: type[M],
        data: ArrowData,
        *,
        validate: bool = False,
-   ) -> list[BaseModel]: ...
+   ) -> list[M]: ...
 
 One-shot conversion from Arrow data to Pydantic model instances. Creates a
 temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
@@ -424,7 +428,7 @@ temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
      - Type
      - Description
    * - ``model_class``
-     - ``type[BaseModel]``
+     - ``type[M]``
      - The Pydantic v2 model class to convert into.
    * - ``data``
      - :py:data:`~arrowmodel.ArrowData`
@@ -436,7 +440,7 @@ temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
      - When ``False``, uses the fast path (``model_construct`` semantics).
        When ``True``, uses the validated path (``model_validate_json``).
 
-**Returns:** ``list[BaseModel]`` -- a list of model instances.
+**Returns:** ``list[M]`` -- a list of model instances.
 
 **Raises:**
 
@@ -486,11 +490,11 @@ model_iter
 .. code-block:: python
 
    def model_iter(
-       model_class: type[BaseModel],
+       model_class: type[M],
        data: ArrowData,
        *,
        validate: bool = False,
-   ) -> Iterator[BaseModel]: ...
+   ) -> Generator[M, None, None]: ...
 
 One-shot lazy iteration from Arrow data to Pydantic model instances. Creates a
 temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
@@ -506,7 +510,7 @@ temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
      - Type
      - Description
    * - ``model_class``
-     - ``type[BaseModel]``
+     - ``type[M]``
      - The Pydantic v2 model class to convert into.
    * - ``data``
      - :py:data:`~arrowmodel.ArrowData`
@@ -518,7 +522,7 @@ temporary :py:class:`~arrowmodel.ArrowModelConverter` internally, calls
      - When ``False``, uses the fast path (``model_construct`` semantics).
        When ``True``, uses the validated path (``model_validate_json``).
 
-**Yields:** ``BaseModel`` -- model instances one at a time.
+**Yields:** ``M`` -- model instances one at a time.
 
 **Raises:**
 
