@@ -141,14 +141,12 @@ class ArrowModelConverter:
             col_idx = schema.get_field_index(arrow_name)
             if col_idx == -1 and is_required(field_info):
                 raise ValueError(f"Required field {arrow_name!r} not in Arrow schema")
-            mappings.append(
-                FieldMapping(
-                    col_idx=col_idx,
-                    py_field_name=field_name,
-                    arrow_type=schema.field(col_idx).type,
-                    nullable=field_info.is_required() is False,
-                )
-            )
+            mappings.append(FieldMapping(
+                col_idx=col_idx,
+                py_field_name=field_name,
+                arrow_type=schema.field(col_idx).type,
+                nullable=field_info.is_required() is False,
+            ))
         self._rust_converter = _core.BatchConverter(model_class, mappings)
 ```
 
