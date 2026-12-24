@@ -10,7 +10,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.13.4",
-    # typing.override arrived in 3.12; the package imports it from here on 3.11.
+    # Imported for typing_extensions.override on every Python version (typing.override is 3.12+).
     "typing-extensions>=4.4",
 ]
 
