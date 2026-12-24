@@ -80,7 +80,7 @@ cargo fmt --manifest-path rust/Cargo.toml
 ### Type check
 
 ```bash
-uv run basedpyright
+uv run ty check
 ```
 
 ### Run all checks (via prek)
@@ -145,7 +145,7 @@ prek install      # Install git hooks
 prek run --all-files  # Run all checks manually
 ```
 
-prek hooks: ruff (lint + format), `cargo fmt --check`, basedpyright (type checking), and the usual whitespace/TOML/YAML checks.
+prek hooks: ruff (lint + format), `cargo fmt --check`, ty (type checking), and the usual whitespace/TOML/YAML checks.
 
 CI (`.github/workflows/quality.yml`) runs prek, then `cargo clippy --all-targets -- -D warnings` (CI only, since a cold run checks every dependency), then pytest.
 

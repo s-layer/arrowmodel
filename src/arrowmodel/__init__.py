@@ -6,14 +6,15 @@ import types
 import typing
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, Self, TypeAlias, TypeVar, cast
 
 from pydantic import AliasChoices, AliasPath, BaseModel
+from typing_extensions import override
 
 from arrowmodel import _core as _core
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
 
     from pydantic.fields import FieldInfo
 
@@ -253,7 +254,10 @@ def _column_lookups(model_class: type[BaseModel], *, validate: bool) -> dict[str
     return lookups
 
 
-class ArrowModelConverter:
+M = TypeVar("M", bound=BaseModel)
+
+
+class ArrowModelConverter(Generic[M]):
     """
     Convert Arrow record-batch data to Pydantic model instances.
 
@@ -272,7 +276,7 @@ class ArrowModelConverter:
 
     def __init__(
         self,
-        model_class: type[BaseModel],
+        model_class: type[M],
         *,
         validate: bool = False,
     ) -> None:
@@ -382,7 +386,7 @@ class ArrowModelConverter:
 
         return field_specs
 
-    def convert(self, data: ArrowData) -> list[BaseModel]:
+    def convert(self, data: ArrowData) -> list[M]:
         """
         Convert Arrow data to a list of Pydantic model instances.
 
@@ -397,7 +401,7 @@ class ArrowModelConverter:
         field_specs = self._resolve_columns(source.fields())
         return source.convert_all(self._model_class, field_specs, self._validate)
 
-    def iter(self, data: ArrowData) -> Iterator[BaseModel]:
+    def iter(self, data: ArrowData) -> Generator[M, None, None]:
         """
         Lazily yield individual model instances from Arrow data.
 
@@ -435,10 +439,11 @@ class ArrowModel(BaseModel):
     (``model_validate_json``).
     """
 
-    _arrow_converter: ClassVar[ArrowModelConverter]
-    _arrow_converter_validated: ClassVar[ArrowModelConverter]
+    _arrow_converter: ClassVar[ArrowModelConverter[Any]]
+    _arrow_converter_validated: ClassVar[ArrowModelConverter[Any]]
 
     @classmethod
+    @override
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
         super().__pydantic_init_subclass__(**kwargs)
         # Always create the converter, even for field-less subclasses, so that
@@ -452,6 +457,12 @@ class ArrowModel(BaseModel):
         # be found on the parent class through the MRO, and a subclass would then
         # convert with its parent's converter.
         cls._arrow_converter_validated = ArrowModelConverter(cls, validate=True)
+
+    @classmethod
+    def _converter(cls, validate: bool) -> ArrowModelConverter[Self]:
+        """Return the converter built for this class, so typed as making its instances."""
+        converter = cls._arrow_converter_validated if validate else cls._arrow_converter
+        return cast("ArrowModelConverter[Self]", converter)
 
     @classmethod
     def convert(cls, data: ArrowData, *, validate: bool = False) -> list[Self]:
@@ -474,11 +485,10 @@ class ArrowModel(BaseModel):
             ValueError: If the Arrow schema is missing a required field, a
                 struct array has null rows, or reading the source fails.
         """
-        converter = cls._arrow_converter_validated if validate else cls._arrow_converter
-        return converter.convert(data)  # type: ignore[return-value]
+        return cls._converter(validate).convert(data)
 
     @classmethod
-    def iter(cls, data: ArrowData, *, validate: bool = False) -> Iterator[Self]:
+    def iter(cls, data: ArrowData, *, validate: bool = False) -> Generator[Self, None, None]:
         """
         Lazily yield individual model instances from Arrow data.
 
@@ -501,16 +511,15 @@ class ArrowModel(BaseModel):
             ValueError: If the Arrow schema is missing a required field, a
                 struct array has null rows, or reading the source fails.
         """
-        converter = cls._arrow_converter_validated if validate else cls._arrow_converter
-        yield from converter.iter(data)  # type: ignore[misc]
+        yield from cls._converter(validate).iter(data)
 
 
 def model_convert(
-    model_class: type[BaseModel],
+    model_class: type[M],
     data: ArrowData,
     *,
     validate: bool = False,
-) -> list[BaseModel]:
+) -> list[M]:
     """
     One-shot conversion from Arrow data to Pydantic model instances.
 
@@ -523,11 +532,11 @@ def model_convert(
 
 
 def model_iter(
-    model_class: type[BaseModel],
+    model_class: type[M],
     data: ArrowData,
     *,
     validate: bool = False,
-) -> Iterator[BaseModel]:
+) -> Generator[M, None, None]:
     """
     Lazily yield individual model instances from Arrow data.
 

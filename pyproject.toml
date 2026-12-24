@@ -10,6 +10,8 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.13.4",
+    # Imported for typing_extensions.override on every Python version (typing.override is 3.12+).
+    "typing-extensions>=4.4",
 ]
 
 [project.urls]
@@ -24,18 +26,18 @@ build-backend = "maturin"
 
 [dependency-groups]
 dev = [
-    "basedpyright>=1.39.3",
     "hypothesis>=6.170.15",
     "ipython>=9.13.0",
     "nanoarrow>=0.9.0; python_version < '3.15'",  # no 3.15 wheels yet
     "pdbpp>=0.12.0.post1",
     "polars>=2.0.0",
-    "pyarrow>=24.0.0",
     "pyarrow-stubs>=20.0.0.20260625",
-    "pytest>=9.0.3",
+    "pyarrow>=24.0.0",
     "pytest-benchmark>=5.2.3",
     "pytest-cov>=6.0.0",
+    "pytest>=9.0.3",
     "ruff>=0.15.12",
+    "ty>=1.5.0",
 ]
 docs = [
     "sphinx>=8.0",
@@ -47,18 +49,30 @@ docs = [
     "sphinxcontrib-mermaid>=1.0",
 ]
 
-[tool.pyright]
-pythonVersion = "3.14"
-typeCheckingMode = "strict"
-include = ["src", "tests"]
-reportPrivateUsage = false
+[tool.ty.environment]
+# The oldest Python this project supports, so newer APIs don't type-check clean.
+python-version = "3.11"
 
-[[tool.pyright.executionEnvironments]]
-root = "tests"
-# Relax rules triggered by incomplete pyarrow-stubs (third-party stub issue)
-reportUnknownMemberType = false
-reportUnknownArgumentType = false
-reportAttributeAccessIssue = false
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.terminal]
+# Warnings fail the run too, so there is no quiet list to miss.
+error-on-warning = true
+
+# ty's default rules, plus these. All but unused-ignore-comment are off by default.
+[tool.ty.rules]
+missing-override-decorator = "error"
+missing-type-argument = "error"
+non-exhaustive-match = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+redundant-condition-strict = "error"
+dynamic-function-decorator-return = "error"
+unsound-yield = "error"
+unsupported-dynamic-base = "error"
+unused-ignore-comment = "error"
 
 [tool.ruff]
 target-version = "py311"
@@ -66,8 +80,9 @@ line-length = 100
 src = ["src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "TCH", "D"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "TCH", "D", "ANN"]
 ignore = [
+    "ANN401",  # allow an explicit Any
     "D1",    # don't require docstrings everywhere
     "D202",  # allow blank line after docstring (common in tests)
     "D203",  # conflicts with D211 (no blank line before class docstring)

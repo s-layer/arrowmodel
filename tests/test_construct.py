@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 import pyarrow as pa
 import pytest
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, PrivateAttr
+from typing_extensions import override
 
 import arrowmodel
 from arrowmodel import ArrowModelConverter, _construct_plan
@@ -99,6 +100,7 @@ class WithPostInit(BaseModel):
     id: int
     seen: ClassVar[list[int]] = []
 
+    @override
     def model_post_init(self, context: Any, /) -> None:
         WithPostInit.seen.append(self.id)
 
@@ -108,6 +110,7 @@ class OverriddenConstruct(BaseModel):
     calls: ClassVar[int] = 0
 
     @classmethod
+    @override
     def model_construct(cls, _fields_set: set[str] | None = None, **values: Any) -> Self:
         OverriddenConstruct.calls += 1
         return super().model_construct(_fields_set, **values)
@@ -337,7 +340,7 @@ class TestParityWithModelConstruct:
         model, batch = CASES["defaults"]
         actual = ArrowModelConverter(model).convert(batch)
         assert actual[0].model_fields_set == {"id"}
-        assert actual[0].doubled == 6
+        assert cast("WithDefaults", actual[0]).doubled == 6
 
 
 class TestDirectConstructionSemantics:

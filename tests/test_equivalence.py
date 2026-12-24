@@ -141,17 +141,14 @@ def _struct_kind(members: list[tuple[Kind, str]]) -> Kind:
     global _struct_counter  # noqa: PLW0603 - unique class names only
     _struct_counter += 1
     names = [f"m{index}" for index in range(len(members))]
-    nested = create_model(  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
-        f"Nested{_struct_counter}",
-        __config__=CONFIG,
-        **{  # pyright: ignore[reportArgumentType]
-            name: (
-                kind.annotation | None,
-                None if how == "plain" else Field(None, alias=f"a{name}"),
-            )
-            for name, (kind, how) in zip(names, members, strict=True)
-        },
-    )
+    fields: dict[str, Any] = {
+        name: (
+            kind.annotation | None,
+            None if how == "plain" else Field(None, alias=f"a{name}"),
+        )
+        for name, (kind, how) in zip(names, members, strict=True)
+    }
+    nested = create_model(f"Nested{_struct_counter}", __config__=CONFIG, **fields)
     keys = [
         f"a{name}" if how == "by_alias" else name
         for name, (_, how) in zip(names, members, strict=True)

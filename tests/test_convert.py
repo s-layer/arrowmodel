@@ -1082,8 +1082,10 @@ class TestTemporalTypes:
         """Timestamp(us, None) produces naive datetime.datetime."""
         results = ArrowModelConverter(TimestampModel).convert(timestamp_us_batch)
         assert len(results) == 3
-        assert results[0].created_at == datetime.datetime(2024, 1, 15, 10, 30, 0, 123456)
-        assert results[0].created_at.tzinfo is None
+        created_at = results[0].created_at
+        assert created_at is not None
+        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, 0, 123456)
+        assert created_at.tzinfo is None
         assert results[1].created_at is None
         assert results[2].created_at == datetime.datetime(2020, 6, 30, 23, 59, 59, 999999)
 
@@ -1098,8 +1100,10 @@ class TestTemporalTypes:
             }
         )
         results = ArrowModelConverter(TimestampModel).convert(batch)
-        assert results[0].created_at == datetime.datetime(2024, 1, 15, 10, 30, 0)
-        assert results[0].created_at.microsecond == 0
+        created_at = results[0].created_at
+        assert created_at is not None
+        assert created_at == datetime.datetime(2024, 1, 15, 10, 30, 0)
+        assert created_at.microsecond == 0
 
     def test_timestamp_aware(self) -> None:
         """Timestamp with UTC timezone produces aware datetime."""
@@ -1112,7 +1116,7 @@ class TestTemporalTypes:
             }
         )
         results = ArrowModelConverter(TimestampModel).convert(batch)
-        created_at = cast("TimestampModel", results[0]).created_at
+        created_at = results[0].created_at
         assert created_at is not None
         assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
         assert created_at.tzinfo == ZoneInfo("UTC")
@@ -1150,7 +1154,7 @@ class TestTemporalTypes:
         """
         expected = timestamp_tz_batch.to_pylist()[0]["created_at"]
         validated = ArrowModelConverter(TimestampModel, validate=True).convert(timestamp_tz_batch)
-        created_at = cast("TimestampModel", validated[0]).created_at
+        created_at = validated[0].created_at
         assert created_at is not None
         assert created_at.isoformat() == expected.isoformat() == "2024-01-15T05:30:00-05:00"
         assert created_at.utcoffset() == datetime.timedelta(hours=-5)
@@ -1168,10 +1172,8 @@ class TestTemporalTypes:
         )
         local = batch.to_pylist()[0]["created_at"]
         assert local.utcoffset().total_seconds() % 60 != 0  # the case under test
-        fast = cast("TimestampModel", ArrowModelConverter(TimestampModel).convert(batch)[0])
-        validated = cast(
-            "TimestampModel", ArrowModelConverter(TimestampModel, validate=True).convert(batch)[0]
-        )
+        fast = ArrowModelConverter(TimestampModel).convert(batch)[0]
+        validated = ArrowModelConverter(TimestampModel, validate=True).convert(batch)[0]
         fast, validated = fast.created_at, validated.created_at
         assert fast == validated == instant
         assert fast is not None and fast.utcoffset() == local.utcoffset()
@@ -1191,9 +1193,7 @@ class TestTemporalTypes:
         batch = pa.record_batch(
             {"created_at": pa.array([instant], type=pa.timestamp("us", tz=zone))}
         )
-        validated = cast(
-            "TimestampModel", ArrowModelConverter(TimestampModel, validate=True).convert(batch)[0]
-        )
+        validated = ArrowModelConverter(TimestampModel, validate=True).convert(batch)[0]
         assert validated.created_at == instant
         assert validated.created_at is not None
         assert validated.created_at.utcoffset() == datetime.timedelta(0)
@@ -1207,9 +1207,9 @@ class TestTemporalTypes:
         )
         fast = ArrowModelConverter(TimestampModel).convert(batch)
         validated = ArrowModelConverter(TimestampModel, validate=True).convert(batch)
-        assert [cast("TimestampModel", m).created_at for m in validated] == [instant, None]
+        assert [m.created_at for m in validated] == [instant, None]
         for f, v in zip(fast, validated, strict=True):
-            f_at, v_at = cast("TimestampModel", f).created_at, cast("TimestampModel", v).created_at
+            f_at, v_at = f.created_at, v.created_at
             assert (f_at.isoformat() if f_at else None) == (v_at.isoformat() if v_at else None)
 
     def test_nanosecond_truncation(self, timestamp_ns_batch: pa.RecordBatch) -> None:
@@ -1616,7 +1616,9 @@ class TestStructTypes:
         assert results[0].outer.inner is not None
         assert isinstance(results[0].outer.inner, InnerModel)
         assert results[0].outer.inner.x == 10
-        assert results[1].outer.inner.x == 20
+        second = results[1].outer
+        assert second is not None and second.inner is not None
+        assert second.inner.x == 20
 
     def test_struct_fields_set(self, struct_batch: pa.RecordBatch) -> None:
         """Nested model has correct model_fields_set (model_construct was used)."""
@@ -1862,7 +1864,7 @@ class TestValidatedPath:
         converter = ArrowModelConverter(ValidatedTimestampModel, validate=True)
         results = converter.convert(batch)
         assert len(results) == 1
-        created_at = cast("ValidatedTimestampModel", results[0]).created_at
+        created_at = results[0].created_at
         assert created_at == datetime.datetime(2024, 1, 15, 10, 30, tzinfo=ZoneInfo("UTC"))
         assert created_at is not None
         assert created_at.utcoffset() == datetime.timedelta(0)
