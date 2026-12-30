@@ -6,6 +6,7 @@ import types
 import typing
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, Self, TypeAlias, TypeVar, cast
 
 from pydantic import AliasChoices, AliasPath, BaseModel
@@ -91,6 +92,33 @@ def _get_nested_model(annotation: Any) -> type[BaseModel] | None:
         if nested is not None:
             return nested
     return None
+
+
+def _decimal_target(model: type[BaseModel], key: str, map_index: int | None) -> bool:
+    """Use exponent notation only when the JSON value feeds Decimal fields."""
+
+    def contains_decimal(annotation: Any) -> bool:
+        if annotation is Decimal:
+            return True
+        args = typing.get_args(annotation)
+        if map_index is not None and typing.get_origin(annotation) is tuple and len(args) == 2:
+            return contains_decimal(args[map_index])
+        return any(contains_decimal(arg) for arg in args)
+
+    # Inspect resolved fields directly. Nested models can have generated
+    # aliases even though the top-level converter disallows alias generators.
+    config = model.model_config
+    by_alias = config.get("validate_by_alias", True)
+    by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+    found = False
+    for name, field in model.__pydantic_fields__.items():
+        alias = field.validation_alias if by_alias else None
+        if key == alias or (key == name and (alias is None or by_name)):
+            # Fields sharing an alias must all accept the same JSON string.
+            if not contains_decimal(field.annotation):
+                return False
+            found = True
+    return found
 
 
 def _is_mapping_annotation(annotation: Any) -> bool:

@@ -121,10 +121,16 @@ pub(crate) fn convert_batch(
     let extractors: Vec<extract::ColumnExtractor<'_>> = unpacked
         .iter()
         .zip(field_specs)
-        .map(|(col, (orig_idx, _, nested_model))| {
+        .map(|(col, (orig_idx, key, nested_model))| {
             // The extractor sees the decoded type, matching the unpacked column.
             let effective_dt = decoded_type(schema.field(*orig_idx).data_type());
-            extract::prepare_extractor(py, col.as_ref(), &effective_dt, nested_model.as_ref())
+            extract::prepare_extractor(
+                py,
+                col.as_ref(),
+                &effective_dt,
+                nested_model.as_ref(),
+                constructor.is_none().then_some((model_cls, key.as_str())),
+            )
         })
         .collect::<Result<_, _>>()?;
 

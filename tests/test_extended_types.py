@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import pyarrow as pa
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from arrowmodel import ArrowModelConverter
 
@@ -77,8 +77,113 @@ class TestFloat16:
 
 
 # ---------------------------------------------------------------------------
-# Decimal128 tests
+# Decimal tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("validate", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [pa.decimal32(5, -2), pa.decimal64(5, -2), pa.decimal128(5, -2), pa.decimal256(5, -2)]
+)
+def test_negative_decimal_scale(dtype: pa.DataType, validate: bool) -> None:
+    """Decimal equality alone misses a change from 1E+2 to 100."""
+    values = [decimal.Decimal(s) for s in ("1E+2", "-120E+2", "0E+2")]
+    batch = pa.record_batch({"amount": pa.array(values, type=dtype)})
+    models = ArrowModelConverter(DecimalModel, validate=validate).convert(batch)
+    for model, row in zip(models, batch.to_pylist(), strict=True):
+        assert model.amount is not None
+        assert model.amount.as_tuple() == row["amount"].as_tuple()
+
+
+@pytest.mark.parametrize("annotation", [int, int | None, bool, list[int]])
+@pytest.mark.parametrize(
+    "dtype", [pa.decimal32(5, -2), pa.decimal64(5, -2), pa.decimal128(5, -2), pa.decimal256(5, -2)]
+)
+def test_negative_decimal_scale_coercion(dtype: pa.DataType, annotation: Any) -> None:
+    """An exponent in the JSON string would break int and bool coercion."""
+    model = create_model("Row", value=(annotation, ...))
+    zero = decimal.Decimal("0E+2")
+    amount = decimal.Decimal("-12E+2")
+    if annotation == list[int]:
+        column = pa.array([[amount, zero]], type=pa.list_(dtype))
+    elif annotation is bool:
+        column = pa.array([zero], type=dtype)
+    else:
+        column = pa.array([amount] if annotation is int else [amount, None], type=dtype)
+    batch = pa.record_batch({"value": column})
+    expected = [model.model_validate(row) for row in batch.to_pylist()]
+    assert ArrowModelConverter(model, validate=True).convert(batch) == expected
+
+
+def test_negative_decimal_scale_mixed_fields() -> None:
+    """Resolve each field independently, including aliases and nested fields."""
+
+    class Item(BaseModel):
+        amount: decimal.Decimal = Field(validation_alias="price")
+        count: int
+
+    class Row(BaseModel):
+        items: list[Item]
+        total: decimal.Decimal
+        quantity: int = Field(validation_alias="qty")
+
+    dtype = pa.decimal128(5, -2)
+    item = pa.struct([("price", dtype), ("count", dtype)])
+    price = decimal.Decimal("120E+2")
+    count = decimal.Decimal("3E+2")
+    batch = pa.record_batch(
+        {
+            "items": pa.array([[{"price": price, "count": count}]], type=pa.list_(item)),
+            "total": pa.array([price], type=dtype),
+            "qty": pa.array([count], type=dtype),
+        }
+    )
+    expected = Row.model_validate(batch.to_pylist()[0])
+    actual = ArrowModelConverter(Row, validate=True).convert(batch)[0]
+    assert actual.model_dump_json() == expected.model_dump_json()
+
+
+def test_negative_decimal_scale_shared_alias() -> None:
+    """A shared JSON value must still be readable by the integer field."""
+
+    class Row(BaseModel):
+        amount: decimal.Decimal = Field(validation_alias="value")
+        count: int = Field(validation_alias="value")
+
+    batch = pa.record_batch({"value": pa.array([decimal.Decimal("1E+2")], pa.decimal128(5, -2))})
+    actual = ArrowModelConverter(Row, validate=True).convert(batch)[0]
+    assert actual.count == 100
+    assert actual.amount == decimal.Decimal("100")
+
+
+def test_negative_decimal_scale_nested_alias() -> None:
+    """Nested model aliases are already resolved by Pydantic."""
+
+    class Item(BaseModel):
+        model_config = ConfigDict(alias_generator=str.upper)
+        count: int
+
+    class Row(BaseModel):
+        item: Item
+
+    dtype = pa.struct([("COUNT", pa.decimal128(5, -2))])
+    batch = pa.record_batch({"item": pa.array([{"COUNT": decimal.Decimal("2E+2")}], dtype)})
+    actual = ArrowModelConverter(Row, validate=True).convert(batch)[0]
+    assert actual.item.count == 200
+
+
+def test_negative_decimal_scale_map() -> None:
+    """Map keys and values may need different decimal formats."""
+
+    class Row(BaseModel):
+        pairs: list[tuple[int, decimal.Decimal]]
+
+    dtype = pa.decimal128(5, -2)
+    pairs = [(decimal.Decimal("1E+2"), decimal.Decimal("-3E+2"))]
+    batch = pa.record_batch({"pairs": pa.array([pairs], type=pa.map_(dtype, dtype))})
+    expected = Row.model_validate(batch.to_pylist()[0])
+    actual = ArrowModelConverter(Row, validate=True).convert(batch)[0]
+    assert actual.model_dump_json() == expected.model_dump_json()
 
 
 class TestDecimal128:

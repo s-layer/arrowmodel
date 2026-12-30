@@ -73,6 +73,7 @@ def _zoned(unit: str, zone: str) -> st.SearchStrategy[dt.datetime]:
 
 
 def primitive_kinds(finite: bool) -> list[Kind]:
+    hundreds = st.integers(-99999, 99999).map(lambda n: Decimal(f"{n}E+2"))
     kinds = [
         Kind(pa.bool_(), st.booleans(), bool),
         Kind(pa.int8(), st.integers(-(2**7), 2**7 - 1), int),
@@ -82,6 +83,8 @@ def primitive_kinds(finite: bool) -> list[Kind]:
         Kind(pa.uint64(), st.integers(0, 2**64 - 1), int),
         Kind(pa.float32(), _floats(32, finite), float),
         Kind(pa.float64(), _floats(64, finite), float),
+        Kind(pa.decimal128(5, -2), hundreds, Decimal),
+        Kind(pa.decimal128(5, -2), hundreds, int),
         Kind(
             pa.decimal128(20, 5),
             st.decimals(min_value=-(10**14), max_value=10**14, places=5),

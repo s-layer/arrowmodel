@@ -72,10 +72,11 @@ pub enum ColumnExtractor<'a> {
     Float16(&'a arrow_array::Float16Array),
     // Decimal variants cache the Python `decimal.Decimal` class (looked up once
     // in prepare_extractor) so the row loop avoids a per-row module import.
-    Decimal128(&'a arrow_array::Decimal128Array, PyObject),
-    Decimal256(&'a arrow_array::Decimal256Array, PyObject),
-    Decimal32(&'a arrow_array::Decimal32Array, PyObject),
-    Decimal64(&'a arrow_array::Decimal64Array, PyObject),
+    // The flag selects exponent notation for Decimal fields during validation.
+    Decimal128(&'a arrow_array::Decimal128Array, PyObject, bool),
+    Decimal256(&'a arrow_array::Decimal256Array, PyObject, bool),
+    Decimal32(&'a arrow_array::Decimal32Array, PyObject, bool),
+    Decimal64(&'a arrow_array::Decimal64Array, PyObject, bool),
     // Extended temporal types
     Date64(&'a arrow_array::Date64Array),
     /// Time32 (second, millisecond) or Time64 (microsecond, nanosecond).
@@ -109,6 +110,21 @@ fn import_decimal_cls(py: Python<'_>) -> PyResult<PyObject> {
     Ok(py.import("decimal")?.getattr("Decimal")?.unbind())
 }
 
+/// Arrow's formatter expands a negative scale into trailing zeros. Keep the
+/// coefficient and exponent separate so Decimal("1E+2") retains its scale.
+fn decimal_string<T: arrow_array::types::DecimalType>(
+    arr: &arrow_array::PrimitiveArray<T>,
+    row: usize,
+    preserve_scale: bool,
+) -> String {
+    let scale = arr.scale();
+    if preserve_scale && scale < 0 {
+        format!("{}E+{}", arr.value(row), scale.unsigned_abs())
+    } else {
+        arr.value_as_string(row)
+    }
+}
+
 /// Pre-resolved nested Pydantic model plan for a column subtree.
 ///
 /// Built once per column by [`build_model_plan`] and threaded (by reference)
@@ -124,6 +140,8 @@ fn import_decimal_cls(py: Python<'_>) -> PyResult<PyObject> {
 pub enum ModelPlan {
     /// No nested model anywhere in this subtree (scalar columns, unions, etc.).
     None,
+    /// A validated Decimal field needs its exponent preserved in JSON.
+    PreserveDecimalScale,
     /// A Struct: its model constructor plus a per-field child plan, in Arrow
     /// field order (aligned positionally with `DataType::Struct(fields)`).
     Struct {
@@ -137,10 +155,18 @@ pub enum ModelPlan {
     Map(Box<ModelPlan>, Box<ModelPlan>),
 }
 
+/// Where a column is read during validation. A map's two children feed
+/// different positions in the field's list of pairs.
+#[derive(Clone, Copy)]
+struct ValidationField<'a, 'py> {
+    model: &'a Bound<'py, PyAny>,
+    key: &'a str,
+    map_index: Option<usize>,
+}
+
 /// Build the [`ModelPlan`] for a column subtree once, resolving the nested
-/// Pydantic model class for every Struct via a single walk. This is the only
-/// place that calls into Python (`arrowmodel._struct_child_models`); the row loop
-/// then reuses the result.
+/// Pydantic model for each Struct and the JSON format for negative-scale
+/// decimals. The row loop reuses the plan without inspecting annotations.
 ///
 /// `nested_model` is the model threaded in from the enclosing annotation (the
 /// leaf model for `list[Model]`, `Some(Model)`; `None` for scalar columns).
@@ -148,6 +174,7 @@ fn build_model_plan(
     py: Python<'_>,
     data_type: &DataType,
     nested_model: Option<&PyObject>,
+    validation_field: Option<ValidationField<'_, '_>>,
 ) -> PyResult<ModelPlan> {
     match data_type {
         DataType::Struct(fields) => {
@@ -169,7 +196,16 @@ fn build_model_plan(
                 .iter()
                 .zip(&child_models)
                 .map(|(field, child_model)| {
-                    build_model_plan(py, field.data_type(), child_model.as_ref())
+                    build_model_plan(
+                        py,
+                        field.data_type(),
+                        child_model.as_ref(),
+                        validation_field.map(|_| ValidationField {
+                            model: model_cls.bind(py),
+                            key: field.name(),
+                            map_index: None,
+                        }),
+                    )
                 })
                 .collect::<PyResult<Vec<ModelPlan>>>()?;
             // Resolve how to build instances from this Struct's fields once.
@@ -186,18 +222,44 @@ fn build_model_plan(
                 py,
                 field.data_type(),
                 nested_model,
+                validation_field,
             )?)))
         }
         DataType::Map(entries_field, _sorted) => {
             if let DataType::Struct(fields) = entries_field.data_type() {
-                let key_plan = build_model_plan(py, fields[0].data_type(), nested_model)?;
-                let val_plan = build_model_plan(py, fields[1].data_type(), nested_model)?;
-                Ok(ModelPlan::Map(Box::new(key_plan), Box::new(val_plan)))
+                let child = |index: usize| {
+                    let target = validation_field.map(|field| ValidationField {
+                        map_index: Some(index),
+                        ..field
+                    });
+                    build_model_plan(py, fields[index].data_type(), nested_model, target)
+                };
+                Ok(ModelPlan::Map(Box::new(child(0)?), Box::new(child(1)?)))
             } else {
                 // The malformed-Map error is raised by prepare_extractor itself;
                 // there is no model to resolve here.
                 Ok(ModelPlan::None)
             }
+        }
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale)
+        | DataType::Decimal256(_, scale)
+            if *scale < 0 =>
+        {
+            // Pydantic accepts "1E+2" as Decimal but rejects it for int and
+            // bool fields. Resolve the target once, outside the row loop.
+            if let Some(field) = validation_field {
+                if py
+                    .import("arrowmodel")?
+                    .getattr("_decimal_target")?
+                    .call1((field.model, field.key, field.map_index))?
+                    .is_truthy()?
+                {
+                    return Ok(ModelPlan::PreserveDecimalScale);
+                }
+            }
+            Ok(ModelPlan::None)
         }
         // Scalars, temporal, binary, union, null, etc. carry no nested model.
         _ => Ok(ModelPlan::None),
@@ -251,8 +313,14 @@ pub fn prepare_extractor<'a>(
     col: &'a dyn Array,
     data_type: &DataType,
     nested_model: Option<&PyObject>,
+    validation_field: Option<(&Bound<'_, PyAny>, &str)>,
 ) -> PyResult<ColumnExtractor<'a>> {
-    let plan = build_model_plan(py, data_type, nested_model)?;
+    let target = validation_field.map(|(model, key)| ValidationField {
+        model,
+        key,
+        map_index: None,
+    });
+    let plan = build_model_plan(py, data_type, nested_model, target)?;
     prepare_extractor_with_plan(py, col, data_type, &plan)
 }
 
@@ -359,24 +427,28 @@ fn prepare_extractor_with_plan<'a>(
                 .downcast_ref::<arrow_array::Decimal128Array>()
                 .expect("Decimal128Array"),
             import_decimal_cls(py)?,
+            matches!(plan, ModelPlan::PreserveDecimalScale),
         )),
         DataType::Decimal256(_, _) => Ok(ColumnExtractor::Decimal256(
             col.as_any()
                 .downcast_ref::<arrow_array::Decimal256Array>()
                 .expect("Decimal256Array"),
             import_decimal_cls(py)?,
+            matches!(plan, ModelPlan::PreserveDecimalScale),
         )),
         DataType::Decimal32(_, _) => Ok(ColumnExtractor::Decimal32(
             col.as_any()
                 .downcast_ref::<arrow_array::Decimal32Array>()
                 .expect("Decimal32Array"),
             import_decimal_cls(py)?,
+            matches!(plan, ModelPlan::PreserveDecimalScale),
         )),
         DataType::Decimal64(_, _) => Ok(ColumnExtractor::Decimal64(
             col.as_any()
                 .downcast_ref::<arrow_array::Decimal64Array>()
                 .expect("Decimal64Array"),
             import_decimal_cls(py)?,
+            matches!(plan, ModelPlan::PreserveDecimalScale),
         )),
         // Extended temporal types
         DataType::Date64 => Ok(ColumnExtractor::Date64(as_primitive_array::<Date64Type>(
@@ -500,10 +572,10 @@ impl<'a> ColumnExtractor<'a> {
             ColumnExtractor::LargeList(arr, _, _) => arr.is_null(row),
             ColumnExtractor::FixedSizeList(arr, _, _) => arr.is_null(row),
             ColumnExtractor::Struct(arr, _, _) => arr.is_null(row),
-            ColumnExtractor::Decimal128(arr, _) => arr.is_null(row),
-            ColumnExtractor::Decimal256(arr, _) => arr.is_null(row),
-            ColumnExtractor::Decimal32(arr, _) => arr.is_null(row),
-            ColumnExtractor::Decimal64(arr, _) => arr.is_null(row),
+            ColumnExtractor::Decimal128(arr, ..) => arr.is_null(row),
+            ColumnExtractor::Decimal256(arr, ..) => arr.is_null(row),
+            ColumnExtractor::Decimal32(arr, ..) => arr.is_null(row),
+            ColumnExtractor::Decimal64(arr, ..) => arr.is_null(row),
             ColumnExtractor::Binary(arr) => arr.is_null(row),
             ColumnExtractor::LargeBinary(arr) => arr.is_null(row),
             ColumnExtractor::FixedSizeBinary(arr) => arr.is_null(row),
@@ -578,18 +650,18 @@ impl<'a> ColumnExtractor<'a> {
                     .collect::<PyResult<Vec<_>>>()?;
                 return constructor.build(py, values);
             }
-            ColumnExtractor::Decimal128(arr, decimal_cls) => {
-                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
-            }
-            ColumnExtractor::Decimal256(arr, decimal_cls) => {
-                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
-            }
-            ColumnExtractor::Decimal32(arr, decimal_cls) => {
-                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
-            }
-            ColumnExtractor::Decimal64(arr, decimal_cls) => {
-                decimal_cls.bind(py).call1((arr.value_as_string(row),))?
-            }
+            ColumnExtractor::Decimal128(arr, decimal_cls, _) => decimal_cls
+                .bind(py)
+                .call1((decimal_string(arr, row, true),))?,
+            ColumnExtractor::Decimal256(arr, decimal_cls, _) => decimal_cls
+                .bind(py)
+                .call1((decimal_string(arr, row, true),))?,
+            ColumnExtractor::Decimal32(arr, decimal_cls, _) => decimal_cls
+                .bind(py)
+                .call1((decimal_string(arr, row, true),))?,
+            ColumnExtractor::Decimal64(arr, decimal_cls, _) => decimal_cls
+                .bind(py)
+                .call1((decimal_string(arr, row, true),))?,
             ColumnExtractor::Binary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
             ColumnExtractor::LargeBinary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
             ColumnExtractor::FixedSizeBinary(arr) => PyBytes::new(py, arr.value(row)).into_any(),
@@ -693,10 +765,18 @@ impl<'a> ColumnExtractor<'a> {
                 }
                 Value::Object(map)
             }
-            ColumnExtractor::Decimal128(arr, _) => Value::String(arr.value_as_string(row)),
-            ColumnExtractor::Decimal256(arr, _) => Value::String(arr.value_as_string(row)),
-            ColumnExtractor::Decimal32(arr, _) => Value::String(arr.value_as_string(row)),
-            ColumnExtractor::Decimal64(arr, _) => Value::String(arr.value_as_string(row)),
+            ColumnExtractor::Decimal128(arr, _, preserve) => {
+                Value::String(decimal_string(arr, row, *preserve))
+            }
+            ColumnExtractor::Decimal256(arr, _, preserve) => {
+                Value::String(decimal_string(arr, row, *preserve))
+            }
+            ColumnExtractor::Decimal32(arr, _, preserve) => {
+                Value::String(decimal_string(arr, row, *preserve))
+            }
+            ColumnExtractor::Decimal64(arr, _, preserve) => {
+                Value::String(decimal_string(arr, row, *preserve))
+            }
             // Binary is emitted as a base64 string: raw bytes are not valid
             // UTF-8 and cannot round-trip through a JSON string. NOTE: Pydantic's
             // default decodes a JSON string into `bytes` as UTF-8, so a plain
