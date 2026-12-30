@@ -1133,6 +1133,16 @@ class TestTemporalTypes:
         assert results[0].created_at == expected
         assert results[0].created_at.astimezone(datetime.UTC) == expected.astimezone(datetime.UTC)
 
+    @pytest.mark.parametrize("validate", [False, True])
+    @pytest.mark.parametrize("zone", ["+05:30", "-03:30", "+00:00"])
+    def test_timestamp_fixed_offset(self, zone: str, validate: bool) -> None:
+        """Preserve both the instant and the local clock for numeric offsets."""
+        batch = pa.record_batch({"created_at": pa.array([0], type=pa.timestamp("us", tz=zone))})
+        expected = batch.to_pylist()[0]["created_at"]
+        actual = model_convert(TimestampModel, batch, validate=validate)[0].created_at
+        assert actual is not None
+        assert actual.isoformat() == expected.isoformat()
+
     def test_timestamp_aware_fast_and_validated_agree(
         self, timestamp_tz_batch: pa.RecordBatch
     ) -> None:

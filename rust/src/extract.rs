@@ -294,9 +294,18 @@ fn prepare_extractor_with_plan<'a>(
         ))),
         DataType::Timestamp(unit, None) => Ok(ColumnExtractor::TimestampNaive(col, *unit)),
         DataType::Timestamp(unit, Some(tz_str)) => {
-            let zoneinfo = py.import("zoneinfo")?;
-            let zi_cls = zoneinfo.getattr("ZoneInfo")?;
-            let tz_obj: PyObject = zi_cls.call1((tz_str.as_ref(),))?.unbind();
+            // Arrow also accepts fixed offsets, which are not ZoneInfo keys.
+            // Match the whole ±HH:MM string since chrono accepts trailing text.
+            let offset = match tz_str.as_bytes() {
+                [b'+' | b'-', _, _, b':', _, _] => tz_str.parse::<chrono::FixedOffset>().ok(),
+                _ => None,
+            };
+            let tz_obj = if let Some(offset) = offset {
+                offset.into_pyobject(py)?.into_any().unbind()
+            } else {
+                let zi_cls = py.import("zoneinfo")?.getattr("ZoneInfo")?;
+                zi_cls.call1((tz_str.as_ref(),))?.unbind()
+            };
             let utc = matches!(
                 tz_str.as_ref(),
                 "UTC" | "Etc/UTC" | "Etc/UCT" | "UCT" | "Zulu"

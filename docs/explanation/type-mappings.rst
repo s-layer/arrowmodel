@@ -186,10 +186,11 @@ Timestamp types
      - Nanoseconds truncated to microseconds
    * - ``Timestamp(*, tz)``
      - ``datetime.datetime`` (aware)
-     - ``tzinfo`` set via ``ZoneInfo``
+     - Named time zone or fixed UTC offset
 
-Timezone-aware timestamps use Python's ``ZoneInfo`` for the timezone. IANA
-timezone strings (like ``"America/New_York"``) are preserved.
+The fast path preserves IANA time zone names such as ``"America/New_York"``
+with Python's ``ZoneInfo``. For fixed offsets such as ``"+05:30"`` or
+``"-03:30"``, it uses ``datetime.timezone``.
 
 In validated mode the value reaches Pydantic as JSON, which carries an offset
 but not a zone name. The model gets the same instant, wall clock and offset as

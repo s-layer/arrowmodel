@@ -108,7 +108,7 @@ def primitive_kinds(finite: bool) -> list[Kind]:
     ]
     for unit in ("s", "ms", "us"):
         kinds.append(Kind(pa.timestamp(unit), _DATETIMES.map(_trunc(unit)), dt.datetime))
-        for zone in ("UTC", "America/New_York", "Asia/Kolkata"):
+        for zone in ("UTC", "America/New_York", "Asia/Kolkata", "+05:30", "-03:30"):
             kinds.append(Kind(pa.timestamp(unit, tz=zone), _zoned(unit, zone), dt.datetime))
     return kinds
 
