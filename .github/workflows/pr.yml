@@ -52,7 +52,7 @@ jobs:
         run: uv run pytest --cov=src/arrowmodel --cov-report=xml --cov-report=term
 
       - name: Post coverage comment
-        uses: MishaKav/pytest-coverage-comment@v1.13.2
+        uses: MishaKav/pytest-coverage-comment@v1.13.3
         with:
           pytest-coverage-path: coverage.xml
           github-token: ${{ secrets.GITHUB_TOKEN }}

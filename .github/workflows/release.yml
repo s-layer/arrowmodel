@@ -95,7 +95,7 @@ jobs:
           name: changelog
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3.1.0
+        uses: softprops/action-gh-release@v3.1.1
         with:
           body_path: CHANGELOG.md
           files: dist/*
